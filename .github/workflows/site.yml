@@ -3,9 +3,7 @@
 # web/site/build.sh needs Python 3 and Emscripten; the screenshots are committed, so no host build runs here.
 name: site
 on:
-  push:
-    branches: [main]
-  workflow_dispatch:
+  workflow_dispatch:                 # (by hand only in CS-1X: the site still describes CS-1)
 permissions:
   contents: read
   pages: write

@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# CS-1X: the FM-1 firmware package (build/cs1.fwsc) on every push and by hand, as a downloadable artifact.
+# The JieLi toolchain comes from JieLi's package server (tools/get_toolchain.sh); the three SDK files the package
+# needs from the AC79 SDK (a sparse checkout of cpu/wl82/tools: GitHub, else Gitee).
+name: firmware
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Host tests (the app on the runner, the CS-1X scripts)
+        run: |
+          pip install Pillow
+          tests/run_host.sh
+      - name: JieLi toolchain
+        run: |
+          tools/get_toolchain.sh "$HOME/.jieli"
+          echo "JIELI_TOOLCHAIN=$HOME/.jieli/toolchain" >> "$GITHUB_ENV"
+      - name: AC79 SDK (the package's three files)
+        run: |
+          for url in https://github.com/Jieli-Tech/fw-AC79_AIoT_SDK.git https://gitee.com/Jieli-Tech/fw-AC79_AIoT_SDK.git; do
+            rm -rf "$HOME/ac79" &&
+            git clone --depth 1 --filter=blob:none --sparse "$url" "$HOME/ac79" &&
+            git -C "$HOME/ac79" sparse-checkout set cpu/wl82/tools &&
+            test -f "$HOME/ac79/cpu/wl82/tools/uboot.boot" && break
+          done
+          ls -la "$HOME/ac79/cpu/wl82/tools/uboot.boot" "$HOME/ac79/cpu/wl82/tools/cfg_tool.bin" "$HOME/ac79/cpu/wl82/tools/cfg/eq_cfg_hw.bin"
+          echo "AC79_SDK=$HOME/ac79" >> "$GITHUB_ENV"
+      - name: Build (fails on the chip's rules: float, 64-bit division, ROM addresses, sizes)
+        run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cs1x-firmware
+          path: |
+            build/cs1.fwsc
+            build/cs1.bin
+            build/host/cs1x_*.wav
+            build/host/cs1x_*.png
