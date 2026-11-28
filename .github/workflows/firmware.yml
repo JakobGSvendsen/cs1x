@@ -34,7 +34,7 @@ jobs:
           done
           ls -la "$HOME/ac79/cpu/wl82/tools/uboot.boot" "$HOME/ac79/cpu/wl82/tools/cfg_tool.bin" "$HOME/ac79/cpu/wl82/tools/cfg/eq_cfg_hw.bin"
           echo "AC79_SDK=$HOME/ac79" >> "$GITHUB_ENV"
-      - name: Build (fails on the chip's rules: float, 64-bit division, ROM addresses, sizes)
+      - name: "Build (fails on the chip's rules - float, 64-bit division, ROM addresses, sizes)"
         run: ./build.sh
       - uses: actions/upload-artifact@v4
         with:
