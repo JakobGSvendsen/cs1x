@@ -14,10 +14,13 @@ build/host/audio_worker_thread_test
 $CC -O2 -Wall -Wno-unused-function -o build/host/sense_test tests/sense_test.c
 build/host/sense_test
 build/host/cs1 build/host/cs1
+for t in tests/scripts/cs1x_*.txt; do                     # CS-1X: scenes, the arpeggiator on MIDI clock, FM, the pages
+    n=$(basename "$t" .txt); build/host/cs1 "build/host/$n" "$t" > "build/host/$n.log"
+done
 python3 - <<'PYEOF'
 from pathlib import Path
 from PIL import Image
-for p in sorted(Path("build/host").glob("cs1-*.ppm")):
+for p in sorted(Path("build/host").glob("cs1*-*.ppm")):
     Image.open(p).resize((480, 480), Image.NEAREST).save(p.with_suffix(".png"))
     p.unlink()
     print("screen ->", p.with_suffix(".png"))

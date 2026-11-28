@@ -17,8 +17,8 @@ static void midi_send(uint32_t st, uint32_t d1, uint32_t d2) { printf("%6u ms  M
 
 /* the script: at t ms, keys down (bit k = key k, 0 = F3), a button edge, a MIDI message. A script file (the second
  * argument) replaces it, a line each: "T keys MASK" (hex or decimal), "T btn ID", "T midi ST D1 D2", "T enc ID N",
- * "T end" */
-typedef struct { uint32_t t, keys; int btn; int enc, n; uint8_t st, d1, d2; } host_ev_t;
+ * "T end", "T shot" (a screen then), "T down ID" / "T up ID" (a button held, let go) */
+typedef struct { uint32_t t, keys; int btn; int enc, n; uint8_t st, d1, d2; uint8_t hold; } host_ev_t;   /* hold: 1 down, 2 up, 0 a tap */
 static const host_ev_t SCRIPT0[] = {
     {200, 1u << 7, -1, -1, 0, 0, 0, 0},                                /* C4 */
     {700, 1u << 7 | 1u << 11 | 1u << 14, -1, -1, 0, 0, 0, 0},          /* + E4 G4: a chord */
@@ -31,7 +31,7 @@ static const host_ev_t SCRIPT0[] = {
 };
 static const host_ev_t *script = SCRIPT0;
 static uint32_t script_n = sizeof SCRIPT0 / sizeof SCRIPT0[0], end_ms = 6500, frame_fps;
-static const uint32_t SHOT[] = {1000, 3000};
+static uint32_t SHOT[64] = {1000, 3000}, shot_n = 2;   /* a script's "T shot" lines replace these */
 
 static void read_script(const char *path)
 {
@@ -41,12 +41,14 @@ static void read_script(const char *path)
     uint32_t n = 0;
     if (!f) { perror(path); exit(1); }
     while (fgets(line, sizeof line, f) && n < 4096u) {
-        host_ev_t e = {0, 0, -1, -1, 0, 0, 0, 0};
+        host_ev_t e = {0, 0, -1, -1, 0, 0, 0, 0, 0};
         unsigned a = 0, b = 0, c = 0;
         if (line[0] == '#' || sscanf(line, "%u %15s", &e.t, what) != 2) continue;
         if (!strcmp(what, "end")) { end_ms = e.t; continue; }
+        if (!strcmp(what, "shot")) { static int own; if (!own) { own = 1; shot_n = 0; } if (shot_n < 64u) SHOT[shot_n++] = e.t; continue; }
         if (!strcmp(what, "keys")) { sscanf(line, "%*u %*s %i", (int *)&e.keys); }
         else if (!strcmp(what, "btn")) { sscanf(line, "%*u %*s %d", &e.btn); }
+        else if (!strcmp(what, "down") || !strcmp(what, "up")) { sscanf(line, "%*u %*s %d", &e.btn); e.hold = what[0] == 'd' ? 1 : 2; }   /* a button held, let go */
         else if (!strcmp(what, "enc")) { sscanf(line, "%*u %*s %d %d", &e.enc, &e.n); }
         else if (!strcmp(what, "midi")) { sscanf(line, "%*u %*s %i %u %u", (int *)&a, &b, &c); e.st = (uint8_t)a; e.d1 = (uint8_t)b; e.d2 = (uint8_t)c; }
         else continue;
@@ -108,7 +110,8 @@ static void platform_poll(void)                 /* one call = one millisecond */
     while (step < script_n && script[step].t <= fm1_ms) {
         const host_ev_t *e = &script[step];
         if (e->st) fake_midi_put(e->st, e->d1, e->d2);
-        else if (e->btn >= 0) { fake_buttons(1u << e->btn); fake_buttons(0); }
+        else if (e->btn >= 0 && e->hold) fake_buttons(e->hold == 1 ? fm1_in.buttons | 1u << e->btn : fm1_in.buttons & ~(1u << e->btn));
+        else if (e->btn >= 0) { uint32_t was = fm1_in.buttons; fake_buttons(was | 1u << e->btn); fake_buttons(was); }
         else if (e->enc >= 0) fake_enc[e->enc % 7] += e->n;
         else fake_keys(e->keys);
         step++;
@@ -131,7 +134,7 @@ static void platform_poll(void)                 /* one call = one millisecond */
             snprintf(name, sizeof name, "%s-%05u.ppm", host_out, frame++);
             write_ppm_as(name);
         }
-    } else if (shot < sizeof SHOT / sizeof SHOT[0] && fm1_ms == SHOT[shot])
+    } else if (shot < shot_n && fm1_ms == SHOT[shot])
         write_ppm(SHOT[shot++]);
     if (fm1_ms >= end_ms) {
         write_wav();

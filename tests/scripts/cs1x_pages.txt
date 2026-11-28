@@ -1,0 +1,15 @@
+# cs1x_pages.txt (CS-1X)
+100 btn 10
+300 shot
+400 btn 10
+600 shot
+700 btn 10
+900 shot
+1000 btn 8
+1100 btn 3
+1300 shot
+1400 enc 5 20
+1500 shot
+1600 btn 7
+1800 shot
+2000 end

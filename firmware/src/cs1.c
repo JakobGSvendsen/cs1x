@@ -1,4 +1,28 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
+/* CS-1X: a 90s-style performance synthesizer for the M-VAVE FM-1, after the way the dual-layer performance synths of
+ * the late 90s were played (two layers a note, six knobs as offsets, two scenes and a morph between them, an
+ * arpeggiator for dance and trance), on CS-1's voice (a fork of twochannels/CS-1: the CS-80-style voice, its
+ * effects, the Dinghy platform). Not made or endorsed by Yamaha or M-VAVE; no sound here is read from their
+ * instruments. The performance layer: cs1x_perf.h; the arpeggiator: cs1x_arp.h; the performances: cs1x_perfs.h.
+ *
+ *   HOME        the performance: its number and name, the scenes, the arpeggiator, the knobs
+ *   KNOB 1..4   on HOME: CUTOFF RESO ATTACK RELEASE (bank A), ASSIGN 1, ASSIGN 2, BALANCE, MORPH (bank B: SEL);
+ *               elsewhere the page's four parameters; SELECT turns the pages
+ *   SEL         on HOME the knob bank A / B; elsewhere layer I / II (its LED lit for II)
+ *   ENV, LFO    SCENE 1, SCENE 2: the knobs to the scene; SAVE held and a scene: the knobs into it
+ *   PLAY        the arpeggiator on / off; SEQ HOLD (the arpeggiator's latch; without it the sustain latch)
+ *   ARP         the ARPEGGIO pages, SCENE (the ASSIGN targets, the layers the knobs reach, the scene CC), then
+ *               PLAY (portamento, glissando, detune), KEYBOARD, MODES, RIBBON, RANDOM
+ *   EDIT        the layer's pages (VCO .. TOUCH, FM on the VCO's WAVE) and the sub oscillator's; FX the effects;
+ *               GLO the MAIN, MIDI and KEYS pages
+ *   PRESETS     a performance, then the user performances U01..U24, within the category ALGO picks on HOME
+ *   SAVE        the performance (layers, knobs, scenes, arpeggiator) into a user slot: SAVE, PRESETS, SAVE again
+ *   REC         MIDI learn (as CS-1); OCT- OCT+ the octave, both together all notes off
+ *   MIDI in     notes, sustain, bend, pressure as CS-1; CC 74 71 73 72 the CUTOFF RESO ATTACK RELEASE knobs, 16 17 the
+ *               ASSIGN knobs, 18 BALANCE, the scene CC (1, the mod wheel, unless set on SCENE) the morph; MIDI clock
+ *               steps the arpeggiator, start restarts it. The knobs on HOME send their CCs out.
+ *
+ * The CS-1 it stands on, as it was: */
 /* CS-1: a CS-80-style synthesizer for the M-VAVE FM-1, on the Dinghy platform (platform.c: updates, the USB
  * rescue, USB-MIDI, USB audio, keys, knobs, LEDs, the screen, a settings sector) with FM-106's dual-core audio
  * worker and TRS MIDI in. The voice: cs1_voice.h (two channels, filters, envelopes, the sub oscillator).
@@ -34,11 +58,13 @@
  *
  * Rules of the road (the chip has no FPU and no libgcc): integers only, no float, no 64-bit division.
  * tests/host.c runs this file on a computer; web/emu in the browser. What platform.c offers: docs/API.md. */
-#define APP_NAME "CS-1"
+#define APP_NAME "CS-1X"
+#define BANK_AT 0x00099000u                     /* the user performances: the sector after CS-1's (0x98000), so CS-1's presets survive */
 #include "platform.c"
 #include <stddef.h>                              /* offsetof (no libc call: a constant) */
 #include "cs1_dsp.h"
 #include "cs1_voice.h"
+#include "cs1x_perf.h"
 #include "cs1_presets.h"
 #include "cs1_random.h"
 
@@ -57,32 +83,38 @@ typedef struct {                                      /* what survives a power-o
     uint8_t key_sense, key_drive, key_curve, key_light, key_at, key_topvel;   /* the keys' own velocity and pressure (Velo): on, DRIVE 1..4, the curve, the lightest press, the pressure range, the top row's fixed velocity */
     uint8_t rolloff;                                 /* TONE: the fixed roll-off above the filters (0 = off, 100 = the CS-80 V's) */
     uint8_t tune, trans, vel_curve;                  /* MAIN: master tune (64 = A440, +-98 cents), transpose (24 = none, +-24 semitones); MODES: the MIDI velocity curve (64 linear) */
+    uint8_t scene_cc;                                /* SCENE: the CC that morphs scene 1 to scene 2 (0 = none) */
     struct { uint8_t cc, page, knob; } learn[16];
     patch_t patch;
+    perf_t perf;                                     /* the performance's knobs, scenes and arpeggiator */
 } settings_t;
+_Static_assert(sizeof(settings_t) <= 256, "the settings fit the platform's 256 bytes");
 static settings_t set;
+static uint8_t knob_bank;                             /* HOME's knobs: 0 CUTOFF RESO ATTACK RELEASE, 1 ASSIGN 1 ASSIGN 2 BALANCE MORPH */
+static uint8_t sustain, sus_held[128 / 8];             /* the pedal (or HOLD without the arpeggiator), and the notes released under it */
 
 /* ---- the panel: pages of four parameters, in the CS-80's sections; each a slider with the panel's cap colour
  * and its top / bottom legend */
-enum { K_NUM = 0, K_BIP, K_FEET, K_WAVE, K_LWAVE, K_ONOFF, K_CHO, K_MCHAN, K_EXPR, K_DIV, K_LDIV, K_TEMPO, K_SUS, K_CENT, K_SEMI, K_SCOPE, K_CAT };   /* how a value is shown */
+enum { K_NUM = 0, K_BIP, K_FEET, K_WAVE, K_LWAVE, K_ONOFF, K_CHO, K_MCHAN, K_EXPR, K_DIV, K_LDIV, K_TEMPO, K_SUS, K_CENT, K_SEMI, K_SCOPE, K_CAT, K_ARPT, K_ARPD, K_BPM, K_ASG, K_LAY, K_OCT1, K_VEL0, K_SCC, K_ONOFFI, K_FMR };   /* how a value is shown */
 /* the randomiser's knobs (RANDOM page): not kept across a power-off */
 typedef struct { uint8_t amount, scope, cat, roll; } rnd_t;
 static rnd_t rnd = {48, 0, 0, 0};
 static const char *const N_SCOPE[4] = {"ALL", "TONES", "GLOBAL", "FX"};
 enum { CW = 0, CG, CR, CK, CY, CS };                  /* a cap: white, green, red, black (a stripe), yellow, silver */
-typedef struct { const char *name; uint8_t off, max, kind, global, color; const char *hi, *lo; } pdesc_t;   /* global 2: settings, 3: the randomiser's */
+typedef struct { const char *name; uint8_t off, max, kind, global, color; const char *hi, *lo; } pdesc_t;   /* global 2: settings, 3: the randomiser's, 4: the performance's */
 #define CH(f, name, max, kind, c, hi, lo) {name, (uint8_t)offsetof(chan_patch_t, f), max, kind, 0, c, hi, lo}
 #define GL(f, name, max, kind, c, hi, lo) {name, (uint8_t)offsetof(patch_t, f), max, kind, 1, c, hi, lo}
 #define ST(f, name, max, kind, c, hi, lo) {name, (uint8_t)offsetof(settings_t, f), max, kind, 2, c, hi, lo}
 #define RN(f, name, max, kind, c, hi, lo) {name, (uint8_t)offsetof(rnd_t, f), max, kind, 3, c, hi, lo}
+#define PF(f, name, max, kind, c, hi, lo) {name, (uint8_t)offsetof(perf_t, f), max, kind, 4, c, hi, lo}
 #define NONE {0, 0, 0, 0, 0, 0, 0, 0}
 typedef struct { const char *title; pdesc_t p[4]; } page_t;
 enum { PG_HOME = 0, PG_VCO, PG_VCO2, PG_VCF, PG_FENV, PG_VENV, PG_VCA2, PG_TOUCH,
-       PG_SUB, PG_SUB2, PG_TRESP, PG_AUTO, PG_PLAY, PG_KBD, PG_SUS, PG_RIB, PG_RND, PG_RING, PG_DRIVE, PG_CHO, PG_DELAY, PG_DELAY2, PG_REVERB, PG_REVERB2, PG_PHASER, PG_MAIN, PG_MIDI, PG_KEYS, PG_KEYS2, NPAGE };
+       PG_SUB, PG_SUB2, PG_TRESP, PG_AUTO, PG_ARP, PG_ARP2, PG_SCN, PG_PLAY, PG_KBD, PG_SUS, PG_RIB, PG_RND, PG_RING, PG_DRIVE, PG_CHO, PG_DELAY, PG_DELAY2, PG_REVERB, PG_REVERB2, PG_PHASER, PG_MAIN, PG_MIDI, PG_KEYS, PG_KEYS2, NPAGE };
 static const page_t PAGES[NPAGE] = {
-    {"TONES", {GL(brill, "BRILL", 127, K_BIP, CG, "+", "-"), GL(reso, "RESO", 127, K_BIP, CR, "+", "-"),
-                       GL(mix, "MIX", 127, K_NUM, CW, "II", "I"), GL(volume, "VOLUME", 127, K_NUM, CK, "10", "0")}},
-    {"VCO",    {CH(feet, "FEET", 5, K_FEET, CW, "2'", "16'"), CH(wave, "WAVE", 2, K_WAVE, CW, "", ""),
+    {"PERFORMANCE", {PF(kn[KN_CUT], "CUTOFF", 127, K_BIP, CG, "+", "-"), PF(kn[KN_RES], "RESO", 127, K_BIP, CR, "+", "-"),
+                     PF(kn[KN_ATK], "ATTACK", 127, K_BIP, CK, "+", "-"), PF(kn[KN_REL], "RELEASE", 127, K_BIP, CY, "+", "-")}},
+    {"VCO",    {CH(feet, "FEET", 5, K_FEET, CW, "2'", "16'"), CH(wave, "WAVE", NWAVE - 1, K_WAVE, CW, "", ""),
                 CH(pw, "PW", 127, K_NUM, CG, "90%", "50%"), CH(pwm, "PWM", 127, K_NUM, CG, "10", "0")}},
     {"VCO 2",  {CH(pwm_spd, "SPEED", 127, K_NUM, CW, "FAST", "SLOW"), CH(noise, "NOISE", 127, K_NUM, CW, "10", "0"), NONE, NONE}},
     {"VCF",    {CH(hp_cut, "HPF", 127, K_NUM, CG, "HIGH", "LOW"), CH(hp_res, "RES.H", 127, K_NUM, CR, "HIGH", "LOW"),
@@ -102,12 +134,18 @@ static const page_t PAGES[NPAGE] = {
                     GL(at_vco, "VCO", 127, K_NUM, CW, "10", "0"), GL(at_vcf, "VCF", 127, K_NUM, CG, "10", "0")}},
     {"AUTO AT", {GL(aat_delay, "DELAY", 127, K_NUM, CK, "LONG", "SHORT"), GL(aat_rise, "RISE", 127, K_NUM, CK, "LONG", "SHORT"),
                  GL(aat_level, "LEVEL", 127, K_NUM, CS, "10", "0"), GL(aat_fall, "FALL", 127, K_NUM, CY, "LONG", "SHORT")}},
-    {"PERFORM", {GL(porta, "PORTA", 127, K_NUM, CW, "LONG", "SHORT"), GL(gliss, "GLISS", 1, K_ONOFF, CK, "", ""),
+    {"ARPEGGIO", {PF(arp_type, "PATTERN", NARPT - 1, K_ARPT, CK, "", ""), PF(arp_oct, "OCTAVE", 3, K_OCT1, CW, "4", "1"),
+                  PF(arp_div, "STEP", NARD - 1, K_ARPD, CK, "", ""), PF(arp_gate, "GATE", 127, K_NUM, CY, "LEG", "SHORT")}},
+    {"ARPEGGIO 2", {PF(arp_swing, "SWING", 127, K_NUM, CW, "1/3", "0"), PF(arp_vel, "VELOC", 127, K_VEL0, CS, "127", ""),
+                    PF(arp_bpm, "TEMPO", 200, K_BPM, CK, "240", "40"), PF(arp_hold, "HOLD", 1, K_ONOFF, CK, "", "")}},
+    {"SCENE",  {PF(as_tgt[0], "ASSIGN1", NAS - 1, K_ASG, CW, "", ""), PF(as_tgt[1], "ASSIGN2", NAS - 1, K_ASG, CW, "", ""),
+                PF(layers, "LAYERS", 3, K_LAY, CK, "", ""), ST(scene_cc, "SCN CC", 119, K_SCC, CK, "119", "OFF")}},
+    {"PLAY", {GL(porta, "PORTA", 127, K_NUM, CW, "LONG", "SHORT"), GL(gliss, "GLISS", 1, K_ONOFF, CK, "", ""),
                  GL(detune, "DETUNE", 127, K_BIP, CW, "+", "-"), GL(vintage, "VINTAG", 127, K_NUM, CW, "10", "0")}},
     {"KEYBOARD", {GL(kb_bl, "BRIL.LO", 127, K_BIP, CG, "+", "-"), GL(kb_bh, "BRIL.HI", 127, K_BIP, CG, "+", "-"),
                   GL(kb_ll, "LEV.LO", 127, K_BIP, CS, "+", "-"), GL(kb_lh, "LEV.HI", 127, K_BIP, CS, "+", "-")}},
     {"MODES",  {ST(sus2, "SUSTAIN", 1, K_SUS, CK, "", ""), GL(unison, "UNISON", 127, K_NUM, CW, "WIDE", "OFF"),
-                ST(vel_curve, "VELOC", 127, K_NUM, CG, "HARD", "SOFT"), NONE}},
+                ST(vel_curve, "VELOC", 127, K_NUM, CG, "HARD", "SOFT"), ST(aat_off, "AUTO AT", 1, K_ONOFFI, CK, "", "")}},
     {"RIBBON",  {ST(rib_hold, "HOLD", 1, K_ONOFF, CK, "", ""), ST(rib_range, "RANGE", 127, K_NUM, CW, "WIDE", "FINE"), ST(rib_return, "RETURN", 127, K_NUM, CK, "SLOW", "FAST"), ST(rib_delay, "DELAY", 127, K_NUM, CK, "LONG", "NONE")}},
     {"RANDOM",  {RN(amount, "AMOUNT", 127, K_NUM, CW, "WILD", "NEAR"), RN(scope, "SCOPE", 3, K_SCOPE, CK, "", ""),
                  RN(cat, "CATEG", 9, K_CAT, CK, "", ""), RN(roll, "ROLL", 127, K_NUM, CY, "", "")}},
@@ -136,11 +174,11 @@ static const page_t PAGES[NPAGE] = {
 };
 /* the pages a button cycles through, for the "2/4" in the header: {first, count} by page */
 static const uint8_t PAGE_GROUP[NPAGE][2] = {
-    {PG_HOME, 1}, {PG_VCO, 7}, {PG_VCO, 7}, {PG_VCO, 7}, {PG_VCO, 7}, {PG_VCO, 7}, {PG_VCO, 7}, {PG_VCO, 7},
-    {PG_SUB, 4}, {PG_SUB, 4}, {PG_SUB, 4}, {PG_SUB, 4}, {PG_PLAY, 5}, {PG_PLAY, 5}, {PG_PLAY, 5}, {PG_PLAY, 5}, {PG_PLAY, 5}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8},
+    {PG_HOME, 1}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11},
+    {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_VCO, 11}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_ARP, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8}, {PG_RING, 8},
     {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_MAIN, 4}, {PG_MAIN, 4}};
 static const char *const N_FEET[6] = {"16'", "8'", "5.3'", "4'", "2.7'", "2'"};
-static const char *const N_WAVE[3] = {"SAW", "PULSE", "BOTH"};
+static const char *const N_WAVE[NWAVE] = {"SAW", "PULSE", "BOTH", "FM"};
 static const char *const N_LWAVE[6] = {"SINE", "TRI", "SAW", "SAW DN", "SQR", "NOISE"};
 static const char *const N_ONOFF[2] = {"OFF", "ON"};
 static const char *const N_CHO[4] = {"OFF", "CHORUS", "TREM", "FLANGE"};
@@ -182,6 +220,7 @@ static void sync_update(void)                         /* the main loop: what the
     }
     clk_running = fm1_ms - clk_last < 2000u;
 }
+#include "cs1x_arp.h"
 
 static const patch_t INIT_PATCH = {                   /* the globals; sound_load(0) fills the channels */
     {{FT_8, W_SAW, 0, 0, 40, 0, 0, 127, 110, 0, 0, 127, 0, 64, 64, 0, 40, 40, 20, 60, 127, 50, 0, 0, 0, 0},
@@ -197,7 +236,7 @@ static const patch_t INIT_PATCH = {                   /* the globals; sound_load
  * takes the default noted; a feet entry is FEET + 1 (0 = 8'). The classic ones are recipes after what is
  * documented about the records (the presets used, the technique), not transcriptions. */
 typedef struct { uint8_t ch, off, val; } tweak_t;      /* ch 0 / 1 (2: both), offsetof(chan_patch_t, ..), the value. A list shorter than
-                                                        * 12 MUST end in TWEND: a zero-filled entry reads as channel I, feet, 16' */
+                                                        * 16 MUST end in TWEND: a zero-filled entry reads as channel I, feet, 16' */
 #define TW(c, f, v) {c, (uint8_t)offsetof(chan_patch_t, f), v}
 #define TWEND {3, 0, 0}
 /* the categories: every sound carries one; a user preset files itself by its panel (classify) */
@@ -220,7 +259,11 @@ typedef struct {
     uint8_t dly_sync, vintage;                        /* the delay's clock division (0 free); vintage 0 = 30 */
     uint8_t dly_tape;                                 /* the delay's tape character */
     uint8_t ph_rate, ph_depth, ph_fb, ph_mix;         /* the phaser (ph_rate 0 = 40, ph_depth 0 = 64, ph_fb 0 = 40; mix 0 = off) */
-    tweak_t tw[12];
+    uint8_t unison, drive;                            /* UNISON (0 off), DRIVE */
+    tweak_t tw[16];
+    const chan_patch_t *xl;                           /* CS-1X: the performance's own two layers (then tone[] is not used) */
+    const char *ln[2];                                /* ... and their names */
+    const perf_t *pf;                                 /* CS-1X: the performance's knobs, scenes and arpeggiator (0: the defaults) */
 } sound_t;
 enum { T_STR1 = 0, T_STR2, T_STR3, T_STR4, T_BRS1, T_BRS2, T_FLUTE, T_BRS3, T_EPIANO, T_BASS, T_CLAV1, T_CLAV2,
        /* (the rest in order) */
@@ -231,7 +274,10 @@ enum { T_STR1 = 0, T_STR2, T_STR3, T_STR4, T_BRS1, T_BRS2, T_FLUTE, T_BRS3, T_EP
 #define F2 (FT_2 + 1)
 #define F53 (FT_53 + 1)
 #define F27 (FT_27 + 1)
+#include "cs1x_perfs.h"
 static const sound_t SOUNDS[] = {
+    /* ---- CS-1X's performances */
+#include "cs1x_sounds.h"
     /* ---- Vangelis */
     {.name = "BLADE BRASS", .cat = C_BRASS, .rv_mix = 56, .tone = {T_BRS1, T_BRS2}, .level = {115, 115}, .brill = 60, .reso = 70, .detune = 70,
      .porta = 18, .at_vco = 30, .at_brill = 90, .cho_mode = CHO_CHORUS, .cho_spd = 22, .cho_depth = 70, .v_a = 62,
@@ -388,15 +434,19 @@ static const sound_t SOUNDS[] = {
 
 #define SET_MAGIC 0xD5u
 
-/* the user presets: 32 slots of 128 bytes in the bank sector, each a magic, the tones and the patch */
-#define NUSER 32u
-#define SLOT_MAGIC 0xA7u
-typedef struct { uint8_t magic, tone[2], layout, cat; patch_t patch; } slot_t;   /* layout: 0 = a slot from before DRIVE / EQ (their bytes read 0); cat: its category, 0 = by its panel */
-_Static_assert(sizeof(slot_t) <= 128, "a slot fits 128 bytes");
-static union { slot_t slot[NUSER]; uint8_t raw[NUSER * 128u]; } bank;   /* (the union pads each slot to 128) */
+/* the user performances: 24 slots of 168 bytes in the bank sector, each a magic, the tones, the patch and the
+ * performance (CS-1's slots were 32 of 128: another magic, so a CS-1 bank in this sector reads as empty) */
+#define NUSER 24u
+#define SLOT_SZ 168u
+#define SLOT_MAGIC 0xC5u
+typedef struct { uint8_t magic, tone[2], layout, cat; patch_t patch; perf_t perf; } slot_t;   /* layout 1; cat: its category, 0 = by its panel */
+_Static_assert(sizeof(slot_t) <= SLOT_SZ, "a slot fits its 168 bytes");
+_Static_assert(NUSER * SLOT_SZ <= 4096u, "the bank fits its sector");
+static union { slot_t slot[NUSER]; uint8_t raw[NUSER * SLOT_SZ]; } bank;
 static uint8_t bank_ok;
 static patch_t loaded;                                /* the panel as the sound or slot left it: the star, RECALL */
-static slot_t *slot_at(uint32_t i) { return (slot_t *)(bank.raw + (i % NUSER) * 128u); }
+static perf_t loaded_perf;                            /* the performance as it left it */
+static slot_t *slot_at(uint32_t i) { return (slot_t *)(bank.raw + (i % NUSER) * SLOT_SZ); }
 static int patch_valid(const patch_t *p)            /* every byte a knob could have made: the tables are indexed by them unchecked */
 {
     const uint8_t *b = (const uint8_t *)p;
@@ -404,14 +454,15 @@ static int patch_valid(const patch_t *p)            /* every byte a knob could h
     for (i = 0; i < sizeof *p; i++)
         if (b[i] > 127u) return 0;
     for (ch = 0; ch < NCH; ch++)
-        if (p->ch[ch].feet > 5u || p->ch[ch].wave > 2u) return 0;
+        if (p->ch[ch].feet > 5u || p->ch[ch].wave >= NWAVE) return 0;
     return p->lfo_wave <= 5u && p->gliss <= 1u && p->cho_mode <= 3u && p->dly_ping <= 1u && p->dly_sync <= 7u && p->lfo_sync <= 5u && p->rv_shift <= 24u;
 }
-static int slot_used(uint32_t i) { return slot_at(i)->magic == SLOT_MAGIC && patch_valid(&slot_at(i)->patch); }
+static int slot_used(uint32_t i) { return slot_at(i)->magic == SLOT_MAGIC && patch_valid(&slot_at(i)->patch) && perf_valid(&slot_at(i)->perf); }
 static uint8_t *param_ptr(const pdesc_t *d)
 {
-    return d->global == 3 ? (uint8_t *)&rnd + d->off : d->global == 2 ? (uint8_t *)&set + d->off : d->global ? (uint8_t *)&patch + d->off : (uint8_t *)&patch.ch[set.chan] + d->off;
+    return d->global == 4 ? (uint8_t *)&perf + d->off : d->global == 3 ? (uint8_t *)&rnd + d->off : d->global == 2 ? (uint8_t *)&set + d->off : d->global ? (uint8_t *)&patch + d->off : (uint8_t *)&patch.ch[set.chan] + d->off;
 }
+#define TONE_OWN 255u                                 /* set.tone: the layer is the performance's own, not one of the tones */
 static void tone_load(uint32_t ch, uint32_t tone)     /* a channel's tone, keeping its feet and level */
 {
     uint8_t feet = patch.ch[ch].feet, level = patch.ch[ch].level;
@@ -426,6 +477,7 @@ static void sound_load(uint32_t i)
     const sound_t *sd = &SOUNDS[i % NSOUND];
     uint32_t ch;
     for (ch = 0; ch < NCH; ch++) {
+        if (sd->xl) { patch.ch[ch] = sd->xl[ch]; set.tone[ch] = TONE_OWN; continue; }   /* CS-1X: the performance's own layer */
         tone_load(ch, sd->tone[ch]);
         patch.ch[ch].feet = sd->feet1[ch] ? (uint8_t)(sd->feet1[ch] - 1u) : (uint8_t)FT_8;
         patch.ch[ch].level = DEF(sd->level[ch], 110);
@@ -471,15 +523,18 @@ static void sound_load(uint32_t i)
     patch.dly_tape = sd->dly_tape;
     patch.ph_rate = DEF(sd->ph_rate, 40); patch.ph_depth = DEF(sd->ph_depth, 64); patch.ph_fb = DEF(sd->ph_fb, 40); patch.ph_mix = sd->ph_mix;
     patch.lfo_sync = 0;
-    patch.drive = 0; patch.drive_lv = 64; patch.eq_lo = patch.eq_hi = 64;
+    patch.drive = sd->drive; patch.drive_lv = 64; patch.eq_lo = patch.eq_hi = 64;
     patch.vintage = DEF(sd->vintage, 30);
     patch.kb_bl = patch.kb_bh = patch.kb_ll = patch.kb_lh = 64;
+    patch.unison = sd->unison;
+    perf = sd->pf ? *sd->pf : PERF_INIT;              /* the knobs, the scenes, the arpeggiator */
+    morph = 0; scene_at = 1;
     for (ch = 0; ch < NCH; ch++) {
         if (sd->at_brill) patch.ch[ch].at_brill = sd->at_brill;
         if (sd->v_a) patch.ch[ch].v_a = sd->v_a;
         if (sd->v_r) patch.ch[ch].v_r = sd->v_r;
     }
-    for (i = 0; i < 12u && sd->tw[i].ch < 3u; i++) {  /* the tweaks to the channels' own parameters */
+    for (i = 0; i < 16u && sd->tw[i].ch < 3u; i++) {  /* the tweaks to the channels' own parameters */
         if (sd->tw[i].ch != 1u) ((uint8_t *)&patch.ch[0])[sd->tw[i].off] = sd->tw[i].val;
         if (sd->tw[i].ch != 0u) ((uint8_t *)&patch.ch[1])[sd->tw[i].off] = sd->tw[i].val;
     }
@@ -522,8 +577,9 @@ static void slot_load(uint32_t i)                     /* a user preset onto the 
     if (!slot_used(i)) return;
     patch = sl->patch;
     if (!sl->layout) { patch.drive = 0; patch.drive_lv = 64; patch.eq_lo = patch.eq_hi = 64; }   /* (an older slot: the fields it did not have, at rest) */
-    set.tone[0] = sl->tone[0] % NTONE;
-    set.tone[1] = sl->tone[1] % NTONE;
+    perf = sl->perf; morph = 0; scene_at = 1;
+    set.tone[0] = sl->tone[0] == TONE_OWN ? (uint8_t)TONE_OWN : sl->tone[0] % NTONE;
+    set.tone[1] = sl->tone[1] == TONE_OWN ? (uint8_t)TONE_OWN : sl->tone[1] % NTONE;
     set.sound = (uint8_t)(NSOUND + i % NUSER);
 }
 static void slot_store(uint32_t i)                    /* the panel into a user preset, and the bank to flash */
@@ -535,21 +591,26 @@ static void slot_store(uint32_t i)                    /* the panel into a user p
     sl->layout = 1;
     sl->cat = (uint8_t)(cat_sel == C_ALL || cat_sel == C_USER ? classify(&patch) : cat_sel);   /* the category browsed at the save, else a guess */
     sl->patch = patch;
+    sl->perf = perf;
     bank_save(bank.raw, sizeof bank.raw);
     set.sound = (uint8_t)(NSOUND + i % NUSER);
-    loaded = patch;
+    loaded = patch; loaded_perf = perf;
 }
 static void sound_or_slot_load(uint32_t i)            /* the ALGO list: the sounds, then the user slots */
 {
     if (i < NSOUND) sound_load(i);
     else slot_load(i - NSOUND);
-    loaded = patch;
+    loaded = patch; loaded_perf = perf;
+    arp_clear();                                      /* (a new performance: the old one's arpeggio ends) */
 }
 static int sound_edited(void)                         /* the panel differs from the sound or slot loaded */
 {
     const uint8_t *a = (const uint8_t *)&patch, *b = (const uint8_t *)&loaded;
     uint32_t i;
     for (i = 0; i < sizeof patch; i++)
+        if (a[i] != b[i]) return 1;
+    a = (const uint8_t *)&perf; b = (const uint8_t *)&loaded_perf;
+    for (i = 0; i < sizeof perf; i++)
         if (a[i] != b[i]) return 1;
     return 0;
 }
@@ -561,9 +622,16 @@ static const char *sound_name(uint32_t i, char *buf)  /* buf: 8 bytes, for "U07"
     return buf;
 }
 
-static int tone_edited(uint32_t ch)                    /* the channel's panel differs from its tone */
+static const char *layer_name(uint32_t ch)            /* the tone's name, or the performance's name for its own layer */
+{
+    if (set.tone[ch] != TONE_OWN) return TONE_NAMES[set.tone[ch] % NTONE];
+    if (set.sound < NSOUND && SOUNDS[set.sound].xl && SOUNDS[set.sound].ln[ch]) return SOUNDS[set.sound].ln[ch];
+    return ch ? "LAYER II" : "LAYER I";
+}
+static int tone_edited(uint32_t ch)                    /* the channel's panel differs from its tone (or its performance's layer) */
 {
     const chan_patch_t *t = &TONES[set.tone[ch] % NTONE], *c = &patch.ch[ch];
+    if (set.tone[ch] == TONE_OWN) t = &loaded.ch[ch];
     const uint8_t *a = (const uint8_t *)t, *b = (const uint8_t *)c;
     uint32_t i;
     for (i = 0; i < sizeof *t; i++)
@@ -591,7 +659,6 @@ static char said[32];
 #define C_KEYB RGB(20, 20, 22)
 #define KEY0 53u                                      /* key 0 = F3 */
 static const uint16_t CAP[6] = {RGB(236, 234, 226), RGB(0, 150, 92), RGB(214, 40, 56), RGB(62, 62, 68), RGB(236, 200, 40), RGB(160, 160, 168)};
-static const uint16_t BTN_COL[4] = {RGB(230, 190, 40), RGB(200, 40, 52), RGB(232, 228, 215), RGB(0, 110, 85)};   /* the tones */
 static uint32_t page = PG_HOME;
 static int black(uint32_t note) { return (0x54Au >> (note % 12u)) & 1u; }
 static void text_box(uint32_t x, uint32_t y, uint32_t w, const char *str, uint16_t c, int align)   /* on the panel */
@@ -609,7 +676,20 @@ static void fmt_value(const pdesc_t *d, uint32_t v, char *s)   /* up to 6 charac
     int32_t n = (int32_t)v, i = 0;
     switch (d->kind) {
     case K_FEET: src = N_FEET[v % 6u]; break;
-    case K_WAVE: src = N_WAVE[v > 2u ? 2u : v]; break;
+    case K_WAVE: src = N_WAVE[v >= NWAVE ? NWAVE - 1u : v]; break;
+    case K_ARPT: src = N_ARPT[v >= NARPT ? NARPT - 1u : v]; break;
+    case K_ARPD: src = N_ARD[v >= NARD ? NARD - 1u : v]; break;
+    case K_ASG: src = N_AS[v >= NAS ? NAS - 1u : v]; break;
+    case K_LAY: src = N_LAYERS[v & 3u]; break;
+    case K_OCT1: n += 1; break;
+    case K_VEL0: if (!v) src = "PLAYED"; break;
+    case K_SCC: if (!v) src = "OFF"; break;
+    case K_ONOFFI: src = N_ONOFF[!(v & 1u)]; break;
+    case K_BPM: if (arp_ext) src = "EXT"; else n += 40; break;
+    case K_FMR: {                                      /* an FM layer's ratio, from its PW */
+        static const char *const R[16] = {".5", "1", "1.5", "2", "3", "3.5", "4", "5", "6", "7", "8", "1.41", "1.75", "2.82", "3.56", "14.1"};
+        src = R[(v >> 3) & 15u]; break;
+    }
     case K_LWAVE: src = N_LWAVE[v > 5u ? 5u : v]; break;
     case K_ONOFF: src = N_ONOFF[v & 1u]; break;
     case K_CHO: src = N_CHO[v > 3u ? 3u : v]; break;
@@ -650,7 +730,7 @@ static void draw_header(uint32_t load)
     const page_t *pg = &PAGES[page];
     char s[8];
     int32_t w = text_w(&FONT_S, pg->title), x0 = (240 - w) / 2;
-    int32_t rl = PAGE_GROUP[page][1] > 1u ? 32 : 8;   /* the left rule starts after the "2/4" */
+    int32_t rl = PAGE_GROUP[page][1] > 9u ? 44 : PAGE_GROUP[page][1] > 1u ? 32 : 8;   /* the left rule starts after the "2/4" ("10/11") */
     cv_begin(240, 24, C_PANEL);
     cv_rect(rl, 12, x0 - 6 - rl, 1, C_RULE);
     {                                              /* the right rule, ending before the version on MAIN */
@@ -663,13 +743,17 @@ static void draw_header(uint32_t load)
         cv_text(218, 4, &FONT_S, set.chan ? "II" : "I", C_PANEL);
     } else if (page == PG_MAIN) {                      /* the firmware's version (the VERSION file) */
         cv_text(238 - text_w(&FONT_S, "V" APP_VER), 4, &FONT_S, "V" APP_VER, C_LEG);
-    } else if (page == PG_HOME) {                      /* the auto after touch's tablet */
-        cv_rect(198, 2, 40, 20, aat_on ? C_ACC : C_SLOT);
-        cv_text(202, 4, &FONT_S, "AUTO", aat_on ? C_PANEL : C_LEG);
+    } else if (page == PG_HOME) {                      /* the knob bank's tablet */
+        cv_rect(206, 2, 32, 20, C_ACC);
+        cv_text(210, 4, &FONT_S, knob_bank ? "K-B" : "K-A", C_PANEL);
     }
     (void)load;
     if (PAGE_GROUP[page][1] > 1u) {                    /* where the button's cycle stands: "2/4" */
-        s[0] = (char)('1' + page - PAGE_GROUP[page][0]); s[1] = '/'; s[2] = (char)('0' + PAGE_GROUP[page][1]); s[3] = 0;
+        uint32_t at = page - PAGE_GROUP[page][0] + 1u, of = PAGE_GROUP[page][1], j = 0;
+        if (at >= 10u) s[j++] = (char)('0' + at / 10u);
+        s[j++] = (char)('0' + at % 10u); s[j++] = '/';
+        if (of >= 10u) s[j++] = (char)('0' + of / 10u);
+        s[j++] = (char)('0' + of % 10u); s[j] = 0;
         cv_text(2, 4, &FONT_S, s, C_LEG);
     }
     cv_blit(0, 0);
@@ -677,27 +761,43 @@ static void draw_header(uint32_t load)
 
 /* column k of a page: the legend above, the slot with its ticks and the cap, the value beside the cap, the legend
  * below, the name; 60 x 136 at (60 k, 26) */
+static const pdesc_t FM_PW = CH(pw, "RATIO", 127, K_FMR, CG, "14.1", ".5"), FM_PWM = CH(pwm, "INDEX", 127, K_NUM, CG, "10", "0");
+static const pdesc_t *page_param(uint32_t pg, uint32_t k)   /* a page's parameter: on an FM layer's VCO page PW and PWM are RATIO and INDEX */
+{
+    if (pg == PG_VCO && patch.ch[set.chan].wave == W_FM && (k == 2u || k == 3u)) return k == 2u ? &FM_PW : &FM_PWM;
+    return &PAGES[pg].p[k & 3u];
+}
 static void draw_param(uint32_t k)
 {
-    const pdesc_t *d = &PAGES[page].p[k];
+    const pdesc_t *d = page_param(page, k);
     uint32_t v, i;
     int32_t y, x = 60 * (int32_t)k;
     char s[8];
     cv_begin(60, 136, C_PANEL);
     if (!d->name) { cv_blit(x, 26); return; }
     v = *param_ptr(d);
-    if (d->hi) cv_text(19 - (text_w(&FONT_S, d->hi) >> 1), 0, &FONT_S, d->hi, C_LEG);
+    {                                                  /* a value that is a word (a pattern, a target): above the slot, in
+                                                        * the top legend's place, not beside the cap where it has no room */
+        int word = d->kind == K_ARPT || d->kind == K_ARPD || d->kind == K_ASG || d->kind == K_LAY || (d->kind == K_VEL0 && !v);
+        if (word) {
+            int32_t w;
+            fmt_value(d, v, s);
+            w = text_w(&FONT_S, s);
+            cv_text(w >= 60 ? 0 : 30 - (w >> 1), 0, &FONT_S, s, C_SILK);
+            s[0] = 0;
+        } else if (d->hi) cv_text(19 - (text_w(&FONT_S, d->hi) >> 1), 0, &FONT_S, d->hi, C_LEG);
+        if (word) v |= 0x100u;                         /* (marks the cap's text as drawn) */
+    }
     cv_rect(16, 22, 7, 80, C_SLOT);                    /* the slot: 72 px of travel */
     for (i = 0; i < 11u; i++) {                        /* the tick marks either side */
         cv_rect(9, 26 + (int32_t)i * 7, 5, 1, C_LEG);
         cv_rect(25, 26 + (int32_t)i * 7, 5, 1, C_LEG);
     }
-    y = d->kind == K_TEMPO ? 26 : 98 - (int32_t)(v * 72u / (d->max ? d->max : 1u));
+    y = d->kind == K_TEMPO ? 26 : 98 - (int32_t)((v & 0xFFu) * 72u / (d->max ? d->max : 1u));
     cv_rect(8, y - 4, 23, 9, CAP[d->color]);           /* the cap */
     cv_rect(8, y - 4, 23, 1, RGB(255, 255, 255));
     if (d->color == CK) cv_rect(11, y, 17, 1, RGB(230, 230, 230));
-    fmt_value(d, v, s);
-    cv_text(33, y - 8, &FONT_S, s, C_SILK);
+    if (!(v & 0x100u)) { fmt_value(d, v, s); cv_text(33, y - 8, &FONT_S, s, C_SILK); }
     if (d->lo) cv_text(19 - (text_w(&FONT_S, d->lo) >> 1), 106, &FONT_S, d->lo, C_LEG);
     {                                                  /* the name centred on the slider, kept inside the column */
         int32_t w = text_w(&FONT_S, d->name), tx = 19 - (w >> 1);
@@ -706,67 +806,148 @@ static void draw_param(uint32_t k)
     cv_blit(x, 26);
 }
 
-/* HOME: the tone selector's two rows (the lit buttons are the tones playing), the sound's name, and the lower
- * panel's performance levers as four short bars */
-static void draw_home(void)
+/* HOME: the performance as a 90s performance synth's display shows it: a backlit LCD with the number and the
+ * name, the two scenes and the morph between them, the arpeggiator, the knobs as dials, the layers. Each part is
+ * drawn when what it shows changed (a signature of it), so a knob's turn redraws the dials alone */
+#define C_LCD RGB(16, 38, 66)                         /* the LCD's backlight */
+#define C_LCDT RGB(175, 228, 255)                     /* its segments */
+#define C_LCDD RGB(56, 92, 128)                       /* dim segments */
+static uint32_t home_sig[5];
+static uint32_t sig_mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
+static void put_num3(char *s, uint32_t n) { s[0] = (char)('0' + n / 100u % 10u); s[1] = (char)('0' + n / 10u % 10u); s[2] = (char)('0' + n % 10u); }
+static void home_lcd(void)
 {
-    uint32_t r, i, k;
-    char nb[8], s[16];
-    const char *nm;
+    char s[24], nb[8];
+    const char *nm = sound_name(set.sound, nb);
+    uint32_t i = 0, j = 0;
     cv_begin(240, 64, C_PANEL);
-    for (r = 0; r < 2u; r++) {
-        cv_text(0, 6 + (int32_t)r * 32, &FONT_S, r ? "II" : "I", C_LEG);
-        for (i = 0; i < 11u; i++) {
-            uint32_t t = TONE_ROW[r][i];
-            int lit = set.tone[r] == t;
-            uint16_t c = BTN_COL[TONE_COLOR[t]];
-            int32_t x = 20 + (int32_t)i * 20, y = (int32_t)r * 32;
-            cv_rect(x, y, 18, 28, lit ? RGB(255, 245, 200) : c);
-            if (!lit) cv_rect(x + 2, y + 2, 14, 24, c);
-            else cv_rect(x + 2, y + 2, 14, 24, RGB(255, 252, 230));
-            if (r == set.chan) cv_rect(x, y + 29, 18, 2, C_ACC);   /* the row PRESETS turns */
-        }
-    }
-    cv_blit(0, 30);
-    for (r = 0; r < 2u; r++) {                         /* the two tones' names */
-        uint32_t j = 0;
-        nm = TONE_NAMES[set.tone[r] % NTONE];
-        s[j++] = r ? 'I' : ' '; s[j++] = 'I'; s[j++] = ' ';
-        while (*nm && j < 14u) s[j++] = *nm++;
-        if (tone_edited(r)) s[j++] = '*';
-        s[j] = 0;
-        text_box(0, 102 + (int32_t)r * 18, 120, s, C_SILK, 0);
-    }
-    nm = sound_name(set.sound, nb);
-    {
-        char sn[20];
-        uint32_t j = 0;
-        while (*nm && j < 17u) sn[j++] = *nm++;
-        if (sound_edited()) sn[j++] = '*';
-        sn[j] = 0;
-        text_box(120, 102, 120, sn, C_ACC, 2);
-    }
-    text_box(120, 120, 120, set.sound < NSOUND ? N_CAT[SOUNDS[set.sound].cat] : "USER", C_LEG, 2);   /* the category */
-    for (k = 0; k < 4u; k++) {                         /* BRILL RESO MIX VOLUME as the lower panel's levers */
-        const pdesc_t *d = &PAGES[PG_HOME].p[k];
-        uint32_t v = *param_ptr(d);
-        int32_t y = 144 + (int32_t)k * 13, w = (int32_t)(v * 120u / 127u);
-        cv_begin(240, 13, C_PANEL);
-        cv_text(0, -2, &FONT_S, d->name, C_LEG);
-        cv_rect(64, 3, 122, 7, C_SLOT);
-        if (d->kind == K_BIP) { cv_rect(125, 2, 1, 9, C_LEG); cv_rect(w < 60 ? 65 + w : 125, 4, w < 60 ? 60 - w : w - 60, 5, CAP[d->color]); }
-        else cv_rect(65, 4, w, 5, CAP[d->color]);
-        fmt_value(d, v, s);
-        cv_text(196, -2, &FONT_S, s, C_SILK);
-        cv_blit(0, y);
-    }
+    cv_rect(2, 0, 236, 64, C_LCDD);
+    cv_rect(3, 1, 234, 62, C_LCD);
+    if (set.sound < NSOUND) { s[i++] = 'P'; put_num3(s + i, set.sound + 1u); i += 3; }
+    else { s[i++] = 'U'; s[i++] = (char)('0' + (set.sound - NSOUND + 1u) / 10u); s[i++] = (char)('0' + (set.sound - NSOUND + 1u) % 10u); }
+    s[i++] = ' '; s[i++] = ' ';
+    { const char *c = set.sound < NSOUND ? N_CAT[SOUNDS[set.sound].cat] : "USER"; while (*c) s[i++] = *c++; }
+    s[i] = 0;
+    cv_text(10, 3, &FONT_S, s, C_LCDT);
+    if (sound_edited()) { cv_rect(190, 4, 40, 15, C_LCDT); cv_text(194, 3, &FONT_S, "EDIT", C_LCD); }
+    i = 0;
+    while (nm[j] && i < 13u) s[i++] = nm[j++];
+    s[i] = 0;
+    cv_text(10, 24, &FONT_L, s, C_LCDT);
+    cv_blit(0, 26);
 }
+static void home_scenes(void)                          /* [SCENE 1] the morph's bar [SCENE 2] */
+{
+    uint32_t sc;
+    int32_t x = 66 + (int32_t)morph * 108 / 127;
+    cv_begin(240, 22, C_PANEL);
+    for (sc = 0; sc < 2u; sc++) {
+        int32_t bx = sc ? 180 : 0;
+        int on = scene_at == sc + 1u;
+        cv_rect(bx, 1, 60, 20, on ? C_ACC : C_SLOT);
+        cv_text(bx + 6, 3, &FONT_S, sc ? "SCENE2" : "SCENE1", on ? C_PANEL : C_LEG);
+    }
+    cv_rect(66, 10, 109, 3, C_SLOT);
+    cv_rect(66, 10, x - 66, 3, CAP[CW]);
+    cv_rect(x - 2, 4, 5, 15, scene_at ? C_LEG : C_SILK);
+    cv_blit(0, 92);
+}
+static void home_arp(void)                             /* ARP UP/DN 2 OCT 1/16 138 BPM HOLD */
+{
+    char s[40];
+    uint32_t i = 0;
+    const char *c;
+    uint16_t col = perf.arp_on ? C_SILK : C_LEG;
+    cv_begin(240, 20, C_PANEL);
+    cv_rect(0, 1, 40, 18, perf.arp_on ? C_ACC : C_SLOT);
+    cv_text(6, 2, &FONT_S, "ARP", perf.arp_on ? C_PANEL : C_LEG);
+    for (c = N_ARPT[perf.arp_type % NARPT]; *c; ) s[i++] = *c++;
+    s[i++] = ' '; s[i++] = (char)('1' + perf.arp_oct % 4u); s[i++] = 'O'; s[i++] = 'C'; s[i++] = 'T'; s[i++] = ' ';
+    for (c = N_ARD[perf.arp_div % NARD]; *c; ) s[i++] = *c++;
+    s[i] = 0;
+    cv_text(46, 2, &FONT_S, s, col);
+    i = 0;
+    if (arp_ext) { s[i++] = 'E'; s[i++] = 'X'; s[i++] = 'T'; }
+    else { uint32_t b = 40u + perf.arp_bpm; if (b >= 100u) s[i++] = (char)('0' + b / 100u); s[i++] = (char)('0' + b / 10u % 10u); s[i++] = (char)('0' + b % 10u); }
+    s[i] = 0;
+    cv_text(170, 2, &FONT_S, s, col);
+    if (perf.arp_hold || (!perf.arp_on && sustain)) { cv_rect(204, 1, 36, 18, CAP[CY]); cv_text(207, 2, &FONT_S, "HOLD", C_PANEL); }
+    cv_blit(0, 118);
+}
+static uint32_t home_knob_val(uint32_t k) { return knob_bank ? (k == 3u ? morph : perf.kn[KN_AS1 + k]) : perf.kn[k]; }
+static void home_knobs(void)                           /* four dials: the arc lit from the centre (from the left for MORPH) */
+{
+    uint32_t k;
+    cv_begin(240, 64, C_PANEL);
+    for (k = 0; k < 4u; k++) {
+        int32_t cx = 30 + 60 * (int32_t)k, cy = 17, r = 14, v = (int32_t)home_knob_val(k), a, pv;
+        int uni = knob_bank && k == 3u;
+        const char *lab = knob_bank ? (k < 2u ? N_AS_SHORT[perf.as_tgt[k] % NAS] : k == 2u ? "BAL" : "MORPH") : N_KN[k];
+        char vs[8];
+        uint32_t i = 0;
+        int32_t n = uni ? v : v - 64;
+        pv = -135 + v * 270 / 127;                     /* the pointer, degrees from the top */
+        for (a = -135; a <= 135; a += 9) {             /* the ring: lit between the centre (or the left end) and the pointer */
+            uint32_t ph = (uint32_t)(a < 0 ? 360 + a : a) * 11930465u;   /* degrees as a phase */
+            int32_t x = cx + ((sine_i(ph) * r) >> 15), y = cy - ((sine_i(ph + 0x40000000u) * r) >> 15);
+            int lit = uni ? a <= pv : (pv >= 0 ? a >= 0 && a <= pv : a <= 0 && a >= pv);
+            cv_rect(x, y, 2, 2, lit ? C_ACC : C_SLOT);
+        }
+        {
+            uint32_t ph = (uint32_t)(pv < 0 ? 360 + pv : pv) * 11930465u;
+            int32_t x = cx + ((sine_i(ph) * (r - 4)) >> 15), y = cy - ((sine_i(ph + 0x40000000u) * (r - 4)) >> 15);
+            cv_line(cx, cy, x, y, C_SILK);
+            cv_rect(cx - 1, cy - 1, 3, 3, C_SILK);
+        }
+        if (n < 0) { vs[i++] = '-'; n = -n; } else if (!uni && n > 0) vs[i++] = '+';
+        if (n >= 100) vs[i++] = (char)('0' + n / 100);
+        if (n >= 10) vs[i++] = (char)('0' + n / 10 % 10);
+        vs[i++] = (char)('0' + n % 10); vs[i] = 0;
+        cv_text(cx - (text_w(&FONT_S, vs) >> 1), 32, &FONT_S, vs, C_SILK);
+        cv_text(cx - (text_w(&FONT_S, lab) >> 1), 48, &FONT_S, lab, knob_bank ? CAP[CY] : C_LEG);
+    }
+    cv_blit(0, 142);
+}
+static void home_layers(void)                          /* I <name> II <name>, a star on an edited layer */
+{
+    char s[40];
+    uint32_t ch, i = 0;
+    for (ch = 0; ch < NCH; ch++) {
+        const char *n = layer_name(ch);
+        uint32_t k = 0;
+        if (ch) { s[i++] = ' '; s[i++] = ' '; s[i++] = 'I'; }
+        s[i++] = 'I'; s[i++] = ' ';
+        while (*n && k < 10u) { s[i++] = *n++; k++; }
+        if (tone_edited(ch)) s[i++] = '*';
+    }
+    s[i] = 0;
+    text_box(0, 206, 240, s, C_LEG, 1);
+}
+static void home_update(int force)                     /* the parts whose content changed (all with force) */
+{
+    uint32_t h[5], k;
+    h[0] = sig_mix(sig_mix(2166136261u, set.sound), (uint32_t)sound_edited());
+    h[1] = sig_mix(sig_mix(2166136261u, morph), scene_at);
+    h[2] = sig_mix(sig_mix(sig_mix(sig_mix(sig_mix(2166136261u, perf.arp_on | perf.arp_hold << 1 | (uint32_t)sustain << 2 | (uint32_t)arp_ext << 3),
+                                   perf.arp_type), perf.arp_oct), perf.arp_div), perf.arp_bpm);
+    h[3] = sig_mix(2166136261u, knob_bank | perf.as_tgt[0] << 1 | perf.as_tgt[1] << 6);
+    for (k = 0; k < NKN; k++) h[3] = sig_mix(h[3], perf.kn[k]);
+    h[3] = sig_mix(h[3], morph);
+    h[4] = sig_mix(sig_mix(sig_mix(2166136261u, set.tone[0] | set.tone[1] << 8), (uint32_t)tone_edited(0) | (uint32_t)tone_edited(1) << 1), set.sound);
+    if (force || h[0] != home_sig[0]) home_lcd();
+    if (force || h[1] != home_sig[1]) home_scenes();
+    if (force || h[2] != home_sig[2]) home_arp();
+    if (force || h[3] != home_sig[3]) home_knobs();
+    if (force || h[4] != home_sig[4]) home_layers();
+    for (k = 0; k < 5u; k++) home_sig[k] = h[k];
+}
+static void draw_home(void) { home_update(0); }
 static void draw_page(uint32_t load)
 {
     uint32_t k;
     lcd_fill(0, 0, 240, 240, C_PANEL);
     draw_header(load);
-    if (page == PG_HOME) { draw_home(); return; }
+    if (page == PG_HOME) { home_update(1); return; }
     for (k = 0; k < 4u; k++)
         draw_param(k);
 }
@@ -853,7 +1034,7 @@ static void draw_status(int32_t oct, uint32_t nvoices)    /* the tones (or a mes
     }
     if (page == PG_HOME) goto rest;                    /* (the names are on the page, the monitor where this line goes) */
     for (ch = 0; ch < NCH; ch++) {                     /* "I STRING 1* II BRASS 2" */
-        const char *n = TONE_NAMES[set.tone[ch] % NTONE];
+        const char *n = layer_name(ch);
         uint32_t k = 0;
         if (ch) { s[i++] = ' '; s[i++] = 'I'; }
         s[i++] = 'I'; s[i++] = ' ';
@@ -924,12 +1105,12 @@ static void keys_apply(void)                        /* the KEYS pages into the s
 static int32_t rib_pos256;                       /* the ribbon's position, 1/256 semitone */
 static uint32_t rib_ms, rib_tick_ms;              /* when it last moved; the spring's last step */
 static uint32_t home_held, home_used;                  /* HOME is down; a key was pressed under it */
-static uint8_t sustain, sus_held[128 / 8];             /* the pedal, and the notes released under it */
 static int32_t oct(void) { return (int32_t)set.oct_plus2 - 2; }
 
 static uint32_t chord_ms;                              /* the last note-on: notes within 60 ms are one chord */
 static void note_on(uint32_t note, uint32_t vel)
 {
+    if (perf.arp_on) { arp_key(note, vel, 1, sustain); return; }   /* the arpeggiator plays it */
     if (sustain && set.sus2 && fm1_ms - chord_ms > 60u) {   /* SUSTAIN II: a new chord ends the one before */
         uint32_t n;
         for (n = 0; n < 128u; n++)
@@ -941,6 +1122,7 @@ static void note_on(uint32_t note, uint32_t vel)
 }
 static void note_off(uint32_t note)
 {
+    if (perf.arp_on) { arp_key(note, 0, 0, sustain); return; }
     if (sustain) sus_held[note >> 3] |= (uint8_t)(1u << (note & 7u));
     else voice_off(note);
 }
@@ -948,11 +1130,43 @@ static void sustain_set(uint32_t on)
 {
     uint32_t n;
     sustain = on != 0;
+    if (!sustain && perf.arp_on) arp_release_unheld();
     if (!sustain)
         for (n = 0; n < 128u; n++)
             if (sus_held[n >> 3] >> (n & 7u) & 1u) { sus_held[n >> 3] &= (uint8_t)~(1u << (n & 7u)); voice_off(n); }
 }
+static void say(const char *m);
 static void changed(void) { dirty = 1; t_change = fm1_ms; }
+static void key_send(uint32_t st, uint32_t note, uint32_t vel)   /* a key's note out over MIDI (with the arpeggiator on, its notes go out instead) */
+{
+    if (!perf.arp_on) midi_send(st, note, vel);
+}
+static void all_notes_off(void)
+{
+    uint32_t k;
+    sustain_set(0); arp_clear();
+    for (k = 0; k < 128u; k++) voice_off(k);
+}
+static void arp_switch(uint32_t on)                   /* PLAY: on or off, from a clean slate either way */
+{
+    all_notes_off();
+    perf.arp_on = (uint8_t)(on != 0);
+    changed();
+    say(on ? "ARP ON" : "ARP OFF");
+}
+static const uint8_t KN_CC[NKN] = {74, 71, 73, 72, 16, 17, 18};   /* the knobs' CCs, in and out */
+static void knob_set(uint32_t k, uint32_t v, int send)   /* a performance knob (k < NKN) or MORPH (k = NKN) */
+{
+    if (k >= NKN) {
+        scene_morph(v);
+        if (send && set.scene_cc) midi_send(0xB0, set.scene_cc, morph);
+    } else {
+        perf.kn[k] = (uint8_t)(v > 127u ? 127u : v);
+        scene_at = 0;
+        if (send) midi_send(0xB0, KN_CC[k], perf.kn[k]);
+    }
+    changed();
+}
 
 /* ---- the randomiser: a category's mean plus random amounts along the corpus's directions (cs1_random.h), then the rules */
 static uint32_t rnd_st;
@@ -1032,13 +1246,18 @@ static void app_init(void)
         set.tune = 64; set.trans = 24; set.vel_curve = 64;
         set.rib_range = 70; set.rib_return = 40; set.rib_hold = 0; set.rib_delay = 28;
         set.key_sense = 1; set.key_drive = 2; set.key_curve = 48; set.key_light = 99; set.key_at = 92; set.key_topvel = 100;
+        set.expr = 0; set.scene_cc = 1;                 /* the mod wheel is the scene control; pressure stays the after touch */
         patch = INIT_PATCH;
         sound_load(0);
-        set.patch = patch;
+        set.patch = patch; set.perf = perf;
     }
-    if (!patch_valid(&set.patch)) { patch = INIT_PATCH; sound_load(0); set.patch = patch; }   /* (another build's layout: a fresh panel) */
+    if (!patch_valid(&set.patch) || !perf_valid(&set.perf) || set.scene_cc > 119u) {   /* (another build's layout: a fresh panel) */
+        patch = INIT_PATCH; sound_load(0); set.patch = patch; set.perf = perf; set.scene_cc = 1;
+    }
     patch = set.patch;
-    loaded = patch;                                    /* (after a power-off the panel as kept is the reference) */
+    perf = set.perf;
+    loaded = patch; loaded_perf = perf;                /* (after a power-off the panel as kept is the reference) */
+    scene_at = 1;
     aat_on = !set.aat_off;
     tone_set = set.rolloff;
     sense_init(keys_analog_mask());
@@ -1046,6 +1265,7 @@ static void app_init(void)
     bank_ok = bank_load(bank.raw, sizeof bank.raw) == 0;
     if (!bank_ok) { uint32_t i; for (i = 0; i < NUSER; i++) slot_at(i)->magic = 0; }
     lcd_fill(0, 0, 240, 240, C_PANEL);
+    perf_apply();
 }
 
 static uint8_t keys_cfg_seen[6];                       /* the KEYS settings the scan was last set up for */
@@ -1076,14 +1296,14 @@ static void app_loop(void)
         if (down >> k & 1u) {
             if (home_held) {                           /* HOME + a key: a tone button; the lower eleven keys row I, the upper row II */
                 uint32_t row = k >= 16u ? 1u : 0u, pos = k >= 16u ? k - 16u : k;
-                if (pos < 11u) { tone_load(row, TONE_ROW[row][pos]); set.patch = patch; changed(); content_dirty = 1u; home_used = 1; }
+                if (pos < 11u) { tone_load(row, TONE_ROW[row][pos]); set.patch = patch; changed(); content_dirty = 1u; home_used = 1; say(TONE_NAMES[set.tone[row] % NTONE]); }
                 held[k] = 255;
                 continue;
             }
             { uint32_t vel = live ? (uint32_t)(set.key_topvel ? set.key_topvel : 1u) : 100u;
-              held[k] = (uint8_t)(base + k); note_on(held[k], vel); midi_send(0x90, held[k], vel); }
+              held[k] = (uint8_t)(base + k); note_on(held[k], vel); key_send(0x90, held[k], vel); }
         }
-        if (up >> k & 1u && held[k] != 255u) { note_off(held[k]); midi_send(0x80, held[k], 0); }
+        if (up >> k & 1u && held[k] != 255u) { note_off(held[k]); key_send(0x80, held[k], 0); }
     }
     {                                                  /* the sensed keys: landed with a velocity, lifted, grazed */
         sense_ev_t e;
@@ -1092,9 +1312,9 @@ static void app_loop(void)
             if (!live || k >= 27u) continue;
             if (e.type == EV_ON) {
                 if (home_held) { held[k] = 255; continue; }   /* a tone button: the switch path took it */
-                held[k] = (uint8_t)(base + k); note_on(held[k], e.vel ? e.vel : 1u); midi_send(0x90, held[k], e.vel ? e.vel : 1u); last_vel = e.vel; last_key = (uint8_t)k;
+                held[k] = (uint8_t)(base + k); note_on(held[k], e.vel ? e.vel : 1u); key_send(0x90, held[k], e.vel ? e.vel : 1u); last_vel = e.vel; last_key = (uint8_t)k;
                 if (page == PG_KEYS || page == PG_KEYS2) { char m[20] = "K   V    R    "; uint32_t r = sn_key[k].dland; m[1] = (char)('0' + k / 10u); m[2] = (char)('0' + k % 10u); m[5] = (char)('0' + e.vel / 100u); m[6] = (char)('0' + e.vel / 10u % 10u); m[7] = (char)('0' + e.vel % 10u); m[10] = (char)('0' + r / 1000u); m[11] = (char)('0' + r / 100u % 10u); m[12] = (char)('0' + r / 10u % 10u); m[13] = (char)('0' + r % 10u); say(m); }
-            } else if (e.type == EV_OFF && held[k] != 255u) { note_off(held[k]); midi_send(0x80, held[k], 0); key_at_sent[k] = 0; }
+            } else if (e.type == EV_OFF && held[k] != 255u) { note_off(held[k]); key_send(0x80, held[k], 0); key_at_sent[k] = 0; }
         }
         if (live && fm1_ms - at_poll_ms >= 10u) {       /* polyphonic pressure from the held keys, ~100 times a second */
             at_poll_ms = fm1_ms;
@@ -1108,7 +1328,7 @@ static void app_loop(void)
                         m[13] = (char)('0' + l / 100u % 10u); m[14] = (char)('0' + l / 10u % 10u); m[15] = (char)('0' + l % 10u);
                         m[18] = (char)('0' + p / 100u % 10u); m[19] = (char)('0' + p / 10u % 10u); m[20] = (char)('0' + p % 10u); say(m);
                     }
-                    if (p != key_at_sent[k]) { key_at_sent[k] = (uint8_t)p; voices_pressure((int32_t)held[k], p); midi_send(0xA0, held[k], p); }
+                    if (p != key_at_sent[k]) { key_at_sent[k] = (uint8_t)p; voices_pressure((int32_t)held[k], p); key_send(0xA0, held[k], p); }
                 }
         }
     }
@@ -1117,17 +1337,32 @@ static void app_loop(void)
     if (b & (1u << BTN_OCT_DOWN) && set.oct_plus2 > 0u) { set.oct_plus2--; changed(); }
     if (b & (1u << BTN_OCT_UP) && set.oct_plus2 < 4u) { set.oct_plus2++; changed(); }
     if (b & (1u << BTN_HOME)) { home_used = 0; page = PG_HOME; }
-    if (b & (1u << BTN_EDIT)) page = page >= PG_VCO && page < PG_TOUCH ? page + 1u : PG_VCO;
-    if (b & (1u << BTN_ENV)) page = page == PG_FENV ? PG_VENV : PG_FENV;
-    if (b & (1u << BTN_LFO)) page = page >= PG_SUB && page < PG_AUTO ? page + 1u : PG_SUB;
+    if (b & (1u << BTN_EDIT)) page = page >= PG_VCO && page < PG_AUTO ? page + 1u : PG_VCO;   /* the layer's pages and the sub oscillator's */
     if (b & (1u << BTN_FX)) page = page >= PG_RING && page < PG_PHASER ? page + 1u : PG_RING;   /* (PHASER is the group's last) */
-    if (b & (1u << BTN_ARP)) page = page >= PG_PLAY && page < PG_RND ? page + 1u : PG_PLAY;
+    if (b & (1u << BTN_ARP)) page = page >= PG_ARP && page < PG_RND ? page + 1u : PG_ARP;
     if (b & (1u << BTN_GLO)) page = page >= PG_MAIN && page < PG_KEYS2 ? page + 1u : PG_MAIN;
-    if (b & (1u << BTN_SEL)) { set.chan ^= 1u; changed(); content_dirty = 1u; }
-    if (b & (1u << BTN_PLAY)) { sustain_set(!sustain); say(sustain ? "HOLD ON" : "HOLD OFF"); }   /* a sustain latch */
-    if (b & (1u << BTN_SEQ)) { set.aat_off ^= 1u; aat_on = !set.aat_off; changed(); say(aat_on ? "AUTO AT ON" : "AUTO AT OFF"); content_dirty = 1u; }
+    if (b & (1u << BTN_SEL)) {                         /* HOME: the knob bank; elsewhere the layer */
+        if (page == PG_HOME) { knob_bank ^= 1u; say(knob_bank ? "KNOBS: ASSIGN BAL MORPH" : "KNOBS: CUT RESO ATK REL"); }
+        else { set.chan ^= 1u; changed(); content_dirty = 1u; }
+    }
+    {                                                  /* SCENE 1 (ENV), SCENE 2 (LFO); SAVE held: store */
+        uint32_t sc;
+        for (sc = 0; sc < 2u; sc++)
+            if (b & (1u << (sc ? BTN_LFO : BTN_ENV))) {
+                if (fm1_in.buttons >> BTN_SAVE & 1u) { scene_store(sc); save_arm = 0; say(sc ? "SCENE 2 STORED" : "SCENE 1 STORED"); }
+                else { scene_recall(sc); say(sc ? "SCENE 2" : "SCENE 1"); }
+                if (set.scene_cc) midi_send(0xB0, set.scene_cc, morph);
+                changed();
+            }
+    }
+    if (b & (1u << BTN_PLAY)) arp_switch(!perf.arp_on);   /* the arpeggiator */
+    if (b & (1u << BTN_SEQ)) {                          /* HOLD: the arpeggiator's latch, else the sustain latch */
+        if (perf.arp_on) { perf.arp_hold ^= 1u; if (!perf.arp_hold) arp_release_unheld(); changed(); say(perf.arp_hold ? "ARP HOLD ON" : "ARP HOLD OFF"); }
+        else { sustain_set(!sustain); say(sustain ? "HOLD ON" : "HOLD OFF"); }
+        if (page == PG_ARP2) content_dirty = 1u;
+    }
     if ((b & (1u << BTN_OCT_DOWN) && fm1_in.buttons >> BTN_OCT_UP & 1u) || (b & (1u << BTN_OCT_UP) && fm1_in.buttons >> BTN_OCT_DOWN & 1u)) {
-        sustain_set(0); for (k = 0; k < 128u; k++) voice_off(k); say("ALL NOTES OFF");   /* OCT- with OCT+: panic */
+        all_notes_off(); say("ALL NOTES OFF");          /* OCT- with OCT+: panic */
     }
     if ((n = fm1_enc_take(ENC_SELECT)) != 0) {        /* the ribbon: a detent bends RANGE cents, up to two octaves */
         int32_t step = (int32_t)RIB_CENTS[set.rib_range] * 256 / 100, was = rib_pos256;
@@ -1200,11 +1435,16 @@ static void app_loop(void)
     }
     for (k = 0; k < 4u; k++)                           /* KNOB 1..4: the page's parameters */
         if ((n = fm1_enc_take(ENC_KNOB1 + k)) != 0) {
-            const pdesc_t *d = &PAGES[page].p[k];
+            const pdesc_t *d = page_param(page, k);
             uint8_t *p;
             int32_t v;
             if (!d->name) continue;
-            if (learn_arm && d->global < 2u) {         /* learning: this is the parameter; now the CC */
+            if (page == PG_HOME && !learn_arm) {       /* HOME: the performance's knobs, two a detent */
+                uint32_t kk = knob_bank ? (k == 3u ? NKN : KN_AS1 + k) : k;
+                knob_set(kk, (uint32_t)clamp((int32_t)home_knob_val(k) + n * 2, 0, 127), 1);
+                continue;
+            }
+            if (learn_arm && (d->global < 2u || d->global == 4u)) {   /* learning: this is the parameter; now the CC */
                 char m[24] = "LEARN ";
                 uint32_t i = 6, j = 0;
                 while (d->name[j]) m[i++] = d->name[j++];
@@ -1214,16 +1454,23 @@ static void app_loop(void)
                 continue;
             }
             p = param_ptr(d);
-            v = clamp((int32_t)*p + n * (d->max >= 100u ? 2 : 1), 0, d->max);   /* (a 0..127 knob: two a detent) */
+            v = clamp((int32_t)*p + n * (d->max >= 100u && d->kind != K_BPM ? 2 : 1), 0, d->max);   /* (a 0..127 knob: two a detent; the tempo one) */
             if (p == &set.nlearn) { if (n < 0 && set.nlearn) { set.nlearn = 0; changed(); say("LEARNS CLEARED"); draw_param(k); } continue; }
-            if (v != *p) { *p = (uint8_t)v; cc_latched[k] = 0; if (p == &rnd.roll) roll(); set.patch = patch; changed(); if (page == PG_HOME) draw_home(); else draw_param(k); tones_drawn = ~0u; if (page_has_drawing()) draw_shape(); }
+            if (v != *p) {
+                *p = (uint8_t)v; cc_latched[k] = 0; if (p == &rnd.roll) roll(); set.patch = patch; changed();
+                if (p == &perf.arp_hold && !v) arp_release_unheld();
+                if (p == &set.aat_off) aat_on = !set.aat_off;
+                if (page == PG_VCO && k == 1u) content_dirty = 1u;   /* WAVE: PW / PWM may have become RATIO / INDEX */
+                if (page == PG_HOME) draw_home(); else draw_param(k); tones_drawn = ~0u; if (page_has_drawing()) draw_shape();
+            }
         }
 
     while (midi_get(&st, &d1, &d2)) {                  /* MIDI in (USB or TRS) */
         if (st != 0xF8u) last_midi_ms = fm1_ms;        /* (the clock alone does not hold a save off) */
         uint32_t m = st & 0xF0u, chn = (st & 15u) + 1u;
-        if (st == 0xF8u) { clock_tick(); continue; }  /* MIDI clock */
-        if (st == 0xFAu) { lfo_reset++; clk_n = 0; clk_t0 = fm1_ms; continue; }   /* start: the sub oscillator from 0 */
+        if (st == 0xF8u) { clock_tick(); arp_midi_clock(); continue; }   /* MIDI clock: the tempo, the arpeggiator's steps */
+        if (st == 0xFAu) { lfo_reset++; clk_n = 0; clk_t0 = fm1_ms; arp_midi_start(); continue; }   /* start: the sub oscillator from 0, the arpeggio from its first step */
+        if (st == 0xFCu) { arp_notes_off(); continue; }   /* stop: the arpeggio's notes end (the next clock goes on) */
         if (st >= 0xF0u) continue;
         if (set.midi_chan && chn != set.midi_chan) continue;
         if (m == 0x90u && d2) note_on(d1, vel_map(d2));
@@ -1255,8 +1502,9 @@ static void app_loop(void)
                 if (set.learn[k].cc == d1) {
                     const pdesc_t *d = &PAGES[set.learn[k].page % NPAGE].p[set.learn[k].knob & 3u];
                     uint8_t *q;
-                    if (!d->name || d->global >= 2u) break;
-                    q = d->global ? (uint8_t *)&patch + d->off : (uint8_t *)&patch.ch[set.chan] + d->off;
+                    if (!d->name || d->global == 2u || d->global == 3u) break;
+                    q = d->global == 4u ? (uint8_t *)&perf + d->off : d->global ? (uint8_t *)&patch + d->off : (uint8_t *)&patch.ch[set.chan] + d->off;
+                    if (d->global == 4u && d->off < NKN) scene_at = 0;   /* (a knob turned by a learned CC) */
                     *q = (uint8_t)(d->max == 127u ? d2 : (d2 * (d->max + 1u)) >> 7);
                     set.patch = patch; changed(); tones_drawn = ~0u;
                     if (page == set.learn[k].page) midi_redraw |= 1u << (set.learn[k].knob & 3u);
@@ -1264,13 +1512,24 @@ static void app_loop(void)
                 }
             if (k < set.nlearn) continue;
             if (set.expr && d1 == set.expr) { voices_pressure(-1, d2); continue; }   /* the expression CC as pressure */
+            if (set.scene_cc && d1 == set.scene_cc) { scene_morph(d2); changed(); continue; }   /* the scene control */
+            {                                                  /* the performance's knobs */
+                uint32_t kk;
+                for (kk = 0; kk < NKN && KN_CC[kk] != d1; kk++) {}
+                if (kk < NKN) { knob_set(kk, d2, 0); continue; }
+            }
             switch (d1) {
             case 64: sustain_set(d2 >= 64u); continue;
             case 120: case 123: sustain_set(0); for (k = 0; k < 128u; k++) voice_off(k); continue;
             case 80: case 81: case 82: case 83: {                       /* the page's four parameters, with pickup */
-                const pdesc_t *d = &PAGES[page].p[d1 - 80u];
+                const pdesc_t *d = page_param(page, d1 - 80u);
                 uint32_t j = d1 - 80u, v, cur;
                 if (!d->name) continue;
+                if (page == PG_HOME) {                                  /* HOME: the bank's knobs, as turned */
+                    uint32_t kk = knob_bank ? (d1 == 83u ? NKN : KN_AS1 + d1 - 80u) : d1 - 80u;
+                    knob_set(kk, d2, 0);
+                    continue;
+                }
                 tgt = param_ptr(d);
                 v = d->max == 127u ? d2 : (d2 * (d->max + 1u)) >> 7;
                 cur = *tgt;
@@ -1290,8 +1549,8 @@ static void app_loop(void)
             }
             case 5: tgt = &patch.porta; break;
             case 7: tgt = &patch.volume; break;
-            case 71: case 85: tgt = &patch.reso; break;
-            case 74: case 84: tgt = &patch.brill; break;
+            case 85: tgt = &patch.reso; break;
+            case 84: tgt = &patch.brill; break;
             case 76: tgt = &patch.lfo_spd; break;
             case 77: case 86: tgt = &patch.lfo_vco; break;
             case 78: tgt = &patch.aat_level; break;
@@ -1299,8 +1558,6 @@ static void app_loop(void)
             case 93: tgt = &patch.cho_depth; break;
             case 94: tgt = &patch.dly_mix; break;
             case 95: tgt = &patch.rv_shim; break;
-            case 72: patch.ch[0].v_r = patch.ch[1].v_r = d2; break;
-            case 73: patch.ch[0].v_a = patch.ch[1].v_a = d2; break;
             case 75: patch.ch[0].v_d = patch.ch[1].v_d = d2; break;
             default: continue;
             }
@@ -1323,6 +1580,7 @@ static void app_loop(void)
     }
 
     sync_update();
+    arp_poll((int)clk_running);
     sounding = voices_sounding();
     for (k = 0; k < NV; k++)                           /* what sounds, on the keys of this octave */
         if (sounding >> k & 1u) {
@@ -1343,13 +1601,13 @@ static void app_loop(void)
     fm1_led_key(BTN_OCT_UP, oct() > 0);
     fm1_led_key(BTN_SEL, set.chan);
     fm1_led_key(BTN_HOME, page == PG_HOME);
-    fm1_led_key(BTN_EDIT, page >= PG_VCO && page <= PG_TOUCH);
-    fm1_led_key(BTN_ENV, page == PG_FENV || page == PG_VENV);
-    fm1_led_key(BTN_LFO, page >= PG_SUB && page <= PG_AUTO);
+    fm1_led_key(BTN_EDIT, page >= PG_VCO && page <= PG_AUTO);
+    fm1_led_key(BTN_ENV, scene_at == 1u || (!scene_at && morph < 64u));   /* the scene the knobs are at (or nearer) */
+    fm1_led_key(BTN_LFO, scene_at == 2u || (!scene_at && morph >= 64u));
     fm1_led_key(BTN_FX, page >= PG_RING && page <= PG_PHASER);
-    fm1_led_key(BTN_ARP, page >= PG_PLAY && page <= PG_RND);
-    fm1_led_key(BTN_PLAY, sustain);
-    fm1_led_key(BTN_SEQ, aat_on);
+    fm1_led_key(BTN_ARP, page >= PG_ARP && page <= PG_RND);
+    fm1_led_key(BTN_PLAY, perf.arp_on && (arp_ns || !arp_n || (fm1_ms & 256u)));   /* the arpeggiator: lit, a step's flicker */
+    fm1_led_key(BTN_SEQ, perf.arp_on ? perf.arp_hold : sustain);
     fm1_led_key(BTN_GLO, page >= PG_MAIN && page <= PG_KEYS2);
     fm1_led_key(BTN_SAVE, save_arm != 0);
     fm1_led_key(BTN_REC, learn_arm != 0);
@@ -1377,7 +1635,9 @@ static void app_loop(void)
         for (k = 0; k < NV; k++)
             if (sounding >> k & 1u && (voices[k].at_eff >> 8) > at) at = voices[k].at_eff >> 8;
         if (pk > meter_hold[0]) meter_hold[0] = pk;
-        if (page_has_drawing()) {
+        if (page == PG_HOME) {
+            if (fm1_ms - strip_ms >= 50u) { strip_ms = fm1_ms; meter_hold[0] -= meter_hold[0] >> 3; home_update(0); }   /* (the dials and the scenes where the monitor was) */
+        } else if (page_has_drawing()) {
             if (lit_drawn == ~0u) { draw_shape(); lit_drawn = 0; }
         } else if (fm1_ms - strip_ms >= 50u) {
             strip_ms = fm1_ms;
@@ -1397,7 +1657,9 @@ static void app_loop(void)
 
     if (sounding || out_peak > 512) loud_ms = fm1_ms;
     if (dirty && !sounding && fm1_ms - t_change > 2000u && fm1_ms - last_midi_ms > 1000u && fm1_ms - loud_ms > 500u) {   /* 2 s after the change, when silent (the tails too) and MIDI is quiet (an erase stalls everything for up to 400 ms) */
+        set.patch = patch; set.perf = perf;
         settings_save(&set, sizeof set);
         dirty = 0;
     }
+    perf_apply();                                      /* the render's panel: the panel with the knobs on it */
 }

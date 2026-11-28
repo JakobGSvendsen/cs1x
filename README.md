@@ -1,3 +1,47 @@
+# CS-1X
+
+A fork of [CS-1](https://github.com/twochannels/CS-1) for the M-VAVE FM-1 that plays like a late-90s dual-layer
+performance synth: two layers a note, six knobs that work as offsets, two scenes with a morph between them, a
+clock-synced arpeggiator, and 26 performances for trance, house and rave (pads, gated chords, acid lines, hoover,
+digital pianos and FM bells). It runs on CS-1's voice and effects, with one new oscillator: a 2-operator FM wave.
+Not made or endorsed by Yamaha or M-VAVE; no sound here is read from either's instruments.
+
+## Playing it
+
+| | |
+| --- | --- |
+| HOME | the performance: number, name, the scenes and the morph, the arpeggiator, the knobs |
+| KNOB 1..4 on HOME | CUTOFF, RESO, ATTACK, RELEASE (bank A); SEL switches to ASSIGN 1, ASSIGN 2, BALANCE, MORPH (bank B) |
+| ENV / LFO | SCENE 1 / SCENE 2; hold SAVE and press one to store the knobs into it |
+| PLAY | arpeggiator on / off; SEQ is HOLD (the arpeggiator's latch, else a sustain latch) |
+| ARP | ARPEGGIO (pattern, octaves, step, gate), ARPEGGIO 2 (swing, velocity, tempo, hold), SCENE (the ASSIGN targets, which layers the knobs reach, the scene CC), then CS-1's PLAY, KEYBOARD, MODES, RIBBON, RANDOM pages |
+| EDIT | the layer's pages and the sub oscillator's (SEL picks layer I or II). WAVE has a fourth setting, FM: PW becomes the ratio, PWM the index |
+| PRESETS | P001..P026 CS-1X's performances, then CS-1's 69 sounds (each a performance with default scenes), then 24 user slots U01..U24 (program change 95..118) |
+
+MIDI in: CC 74, 71, 73, 72 move CUTOFF, RESO, ATTACK, RELEASE; CC 16 and 17 the ASSIGN knobs, 18 BALANCE; CC 1 (the
+scene CC, set on the SCENE page) morphs scene 1 into scene 2. The HOME knobs send the same CCs out. MIDI clock drives
+the arpeggiator (start restarts the pattern on the bar), otherwise each performance's own tempo. The keys' pressure
+stays the after touch (CS-1's EXPR CC now defaults to off, so the mod wheel is free for the scenes).
+
+## What changed from CS-1
+
+| | |
+| --- | --- |
+| `firmware/src/cs1x_perf.h` | the performance: knob offsets, ASSIGN targets, scenes and morph, `perf_apply` (the panel plus the knobs into `vp`, the copy the render plays) |
+| `firmware/src/cs1x_arp.h` | the arpeggiator (main loop; MIDI clock or internal tempo) |
+| `firmware/src/cs1x_perfs.h`, `cs1x_sounds.h` | the 26 performances |
+| `firmware/src/cs1_voice.h`, `cs1_fx.h` | render from `vp`; `W_FM` (a sine carrier phase-modulated by a sine at one of 16 ratios) |
+| `firmware/src/cs1.c` | the HOME screen, buttons, pages, MIDI, settings (+ the performance), 24 user slots of 168 bytes at flash 0x99000 (CS-1's bank at 0x98000 is left alone) |
+| `tools/build.py` | package identity `FM-1_97N` |
+| `tests/host.c` | script lines `T shot`, `T down ID`, `T up ID`; `tests/scripts/cs1x_*.txt` |
+
+Not checked here: the device build (it needs the JieLi toolchain and the AC79 SDK, see below) and the CPU load on the
+chip. An FM layer costs more than a sawtooth; play an eight-note chord on DIGI PIANO or DIGI WAVE and read the load
+on the status line (the two numbers after VOICES). The web emulator and the documentation site under `web/` still
+describe CS-1.
+
+---
+
 # CS-1
 
 A CS-80-style synthesizer firmware for the M-VAVE FM-1: a sound module for a dawless rig, played over

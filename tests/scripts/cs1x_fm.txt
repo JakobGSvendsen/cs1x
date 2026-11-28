@@ -1,0 +1,19 @@
+# cs1x_fm.txt (CS-1X)
+100 midi 0xC0 10 0
+300 midi 0x90 60 60
+300 midi 0x90 64 90
+300 midi 0x90 67 120
+1500 midi 0x80 60 0
+1500 midi 0x80 64 0
+1500 midi 0x80 67 0
+1800 midi 0x90 72 127
+2400 midi 0x80 72 0
+2600 btn 6
+2700 shot
+3000 midi 0xC0 23 0
+3200 midi 0x90 72 100
+3200 midi 0x90 79 100
+4500 midi 0x80 72 0
+4500 midi 0x80 79 0
+4600 shot
+7000 end

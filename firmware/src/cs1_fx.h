@@ -21,9 +21,9 @@ static int32_t dly_m16, dly_m16_d;                   /* the tape's wander, in 1/
 static inline uint32_t dly_back(uint32_t back) { uint32_t p = dly_w + DLY_LEN - back; return p >= DLY_LEN ? p - DLY_LEN : p; }
 static void fx_delay(int32_t *st, uint32_t n)       /* st: L R L R ..., in place */
 {
-    uint32_t i, time = patch.dly_sync ? sync_dly : DLY_TIME[patch.dly_time], half = time >> 1;
-    int32_t fb = patch.dly_fb * 250, mix = patch.dly_mix * 258, damp = 32767 - patch.dly_damp * 230;
-    int32_t tape = patch.dly_tape, drive = 32767 + tape * 258, m16;
+    uint32_t i, time = vp.dly_sync ? sync_dly : DLY_TIME[vp.dly_time], half = time >> 1;
+    int32_t fb = vp.dly_fb * 250, mix = vp.dly_mix * 258, damp = 32767 - vp.dly_damp * 230;
+    int32_t tape = vp.dly_tape, drive = 32767 + tape * 258, m16;
     if (tape) {                                     /* TAPE: the repeats wander (wow and flutter), darken and saturate */
         int32_t target;
         damp -= tape * 120;
@@ -46,11 +46,11 @@ static void fx_delay(int32_t *st, uint32_t n)       /* st: L R L R ..., in place
             back = clamp((int32_t)time + (m16 >> 4) - 32, 2, (int32_t)DLY_LEN - 2);   /* (the wander kept inside the line at the extremes) */
             a = dly_back((uint32_t)back); b = dly_back((uint32_t)back + 1u);
             tap = dly_line[a] + (((dly_line[b] - dly_line[a]) * (int32_t)fr) >> 4);
-            if (patch.dly_ping) { back = clamp((int32_t)half + (m16 >> 4) - 32, 2, (int32_t)DLY_LEN - 2); a = dly_back((uint32_t)back); b = dly_back((uint32_t)back + 1u); tap2 = dly_line[a] + (((dly_line[b] - dly_line[a]) * (int32_t)fr) >> 4); }
+            if (vp.dly_ping) { back = clamp((int32_t)half + (m16 >> 4) - 32, 2, (int32_t)DLY_LEN - 2); a = dly_back((uint32_t)back); b = dly_back((uint32_t)back + 1u); tap2 = dly_line[a] + (((dly_line[b] - dly_line[a]) * (int32_t)fr) >> 4); }
             else tap2 = tap;
         } else {
             tap = dly_line[dly_back(time)];
-            tap2 = patch.dly_ping ? dly_line[dly_back(half)] : tap;
+            tap2 = vp.dly_ping ? dly_line[dly_back(half)] : tap;
         }
         dly_lp += mulq15r(tap - dly_lp, damp);      /* the loop's damping (rounded: no DC limit cycle) */
         { int32_t f = mulq15r(dly_lp, fb);
@@ -72,9 +72,9 @@ static uint32_t ph_lfo;
 static void fx_phaser(int32_t *st, uint32_t n)
 {
     uint32_t i, k, c;
-    int32_t mix = patch.ph_mix * 258, fb = patch.ph_fb * 180, depth = patch.ph_depth;
+    int32_t mix = vp.ph_mix * 258, fb = vp.ph_fb * 180, depth = vp.ph_depth;
     if (!mix) return;
-    ph_lfo += LFO_INC[(patch.ph_rate * 3u) >> 2] * (n / CTL);   /* 0.1 .. ~9 Hz, a block at a time */
+    ph_lfo += LFO_INC[(vp.ph_rate * 3u) >> 2] * (n / CTL);   /* 0.1 .. ~9 Hz, a block at a time */
     for (c = 0; c < 2u; c++) {
         int32_t lfo = sine_i(ph_lfo + (c ? 0x40000000u : 0u)), idx = 64 + ((lfo * depth) >> 16), a1;
         a1 = PH_A[clamp(idx, 0, 127)];
@@ -168,8 +168,8 @@ static inline int32_t delay32(int32_t *z, uint32_t len, uint32_t *w, int32_t x)
 static void fx_reverb(const int32_t *st, int32_t *wet, uint32_t n)   /* st: L R ... in; wet: L R ... out (the wet alone) */
 {
     uint32_t i;
-    int32_t decay = PLATE_D[patch.rv_size], mix = patch.rv_mix * 258, damp = 32767 - patch.rv_damp * 150;
-    int32_t shim = patch.rv_shim * 240;          /* 0 .. 0.93 of the loop's unity gain (below) */
+    int32_t decay = PLATE_D[vp.rv_size], mix = vp.rv_mix * 258, damp = 32767 - vp.rv_damp * 150;
+    int32_t shim = vp.rv_shim * 240;          /* 0 .. 0.93 of the loop's unity gain (below) */
     int32_t in_g;
     if (!mix && !shim) { for (i = 0; i < 2u * n; i++) wet[i] = 0; return; }
     /* a sustained input builds up ~1 / (1 - decay) in the tanks: the input is scaled by the loss so a held chord sits
@@ -232,7 +232,7 @@ static void fx_reverb(const int32_t *st, int32_t *wet, uint32_t n)   /* st: L R 
             b = sh_line[(sh_w - db) & (SH_LEN - 1u)]; b += ((sh_line[(sh_w - db - 1u) & (SH_LEN - 1u)] - b) * fr) >> 8;
             wa = (32767 - sine_i((da << 19) + 0x40000000u)) >> 1;   /* a raised cosine over the grain: the two sum to one */
             sh_fb = mulq15(a, wa) + mulq15(b, 32767 - wa);
-            sh_ph = (sh_ph + (SH_LEN << 8) - SHIFT_INC[patch.rv_shift > 24u ? 24u : patch.rv_shift]) & ((SH_LEN << 8) - 1u);   /* the heads run ahead: the interval */
+            sh_ph = (sh_ph + (SH_LEN << 8) - SHIFT_INC[vp.rv_shift > 24u ? 24u : vp.rv_shift]) & ((SH_LEN << 8) - 1u);   /* the heads run ahead: the interval */
             sh_w++;
         }
         wet[2u * i] = mulq15(l, mix);

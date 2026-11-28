@@ -1,0 +1,54 @@
+# cs1x_scenes.txt (CS-1X)
+100 midi 0xC0 5 0
+300 midi 0x90 48 110
+320 midi 0x90 51 90
+340 midi 0x90 55 100
+600 midi 0x80 48 0
+600 midi 0x80 51 0
+600 midi 0x80 55 0
+1000 midi 0xB0 1 0
+1100 midi 0xB0 1 4
+1200 midi 0xB0 1 8
+1300 midi 0xB0 1 12
+1400 midi 0xB0 1 16
+1500 midi 0xB0 1 20
+1600 midi 0xB0 1 24
+1700 midi 0xB0 1 28
+1800 midi 0xB0 1 32
+1900 midi 0xB0 1 36
+2000 midi 0xB0 1 40
+2100 midi 0xB0 1 44
+2200 midi 0xB0 1 48
+2300 midi 0xB0 1 52
+2400 midi 0xB0 1 56
+2500 midi 0xB0 1 60
+2600 midi 0xB0 1 64
+2700 midi 0xB0 1 68
+2800 midi 0xB0 1 72
+2900 midi 0xB0 1 76
+3000 midi 0xB0 1 80
+3100 midi 0xB0 1 84
+3200 midi 0xB0 1 88
+3300 midi 0xB0 1 92
+3400 midi 0xB0 1 96
+3500 midi 0xB0 1 100
+3600 midi 0xB0 1 104
+3700 midi 0xB0 1 108
+3800 midi 0xB0 1 112
+3900 midi 0xB0 1 116
+4000 midi 0xB0 1 120
+4100 midi 0xB0 1 124
+2500 shot
+4300 btn 4
+4400 shot
+5000 btn 5
+5100 shot
+5600 enc 2 10
+5700 shot
+6000 down 9
+6050 btn 5
+6100 up 9
+6200 shot
+7000 btn 12
+7100 shot
+8000 end

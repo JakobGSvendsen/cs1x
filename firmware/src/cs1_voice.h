@@ -15,7 +15,8 @@
 #endif
 
 enum { FT_16 = 0, FT_8, FT_53, FT_4, FT_27, FT_2 };  /* feet: the octave of a channel, with the fifths (5 1/3', 2 2/3') between */
-enum { W_SAW = 0, W_PULSE, W_BOTH };                 /* the VCO's wave */
+enum { W_SAW = 0, W_PULSE, W_BOTH, W_FM };           /* the VCO's wave; FM: a 2-operator sine pair (PW the ratio, PWM the index) */
+#define NWAVE 4u
 enum { LW_SINE = 0, LW_TRI, LW_SAW, LW_SAWDN, LW_SQR, LW_NOISE };   /* the sub oscillator's: sine, triangle, sawtooth, inverted sawtooth, square, noise (a random level a cycle) */
 
 typedef struct {                  /* a channel's panel: 0..127 unless said; the order is the settings' and
@@ -57,6 +58,7 @@ enum { CHO_OFF = 0, CHO_CHORUS, CHO_TREMOLO, CHO_FLANGE };
 
 typedef struct {
     uint32_t ph;                  /* the VCO */
+    uint32_t mph;                 /* W_FM: the modulator's phase */
     int32_t h1, h2, l1, l2;       /* the filters' states */
     int32_t fenv, fenv_inc;       /* VCF envelope: semitones in 1/4096; the attack's step a tick */
     int32_t venv;                 /* VCA envelope, Q24 */
@@ -85,7 +87,9 @@ typedef struct {
     chan_state_t c[NCH];
 } voice_t;
 
-static patch_t patch;
+static patch_t patch;                   /* the panel: the main loop's (pages, presets, MIDI) */
+static patch_t vp;                      /* what the render plays: the panel with the performance's knob offsets on it
+                                         * (perf_apply in the main loop, a byte at a time, as the panel was before) */
 static voice_t voices[NV];
 static volatile int32_t bend256;        /* pitch bend, 1/256 semitone (the main loop's) */
 static volatile int32_t tune256;        /* master TUNE and TRANS, 1/256 semitone (the main loop's: the MAIN page) */
@@ -132,15 +136,15 @@ static void block_prepare(void)
     g_at = 0;
     for (i = 0; i < NV; i++)
         if (voices[i].active && (voices[i].at_eff >> 8) > g_at) g_at = voices[i].at_eff >> 8;
-    spd = patch.lfo_spd + ((127u - patch.lfo_spd) * (uint32_t)g_at * patch.at_spd >> 14);   /* AFTER SPEED */
+    spd = vp.lfo_spd + ((127u - vp.lfo_spd) * (uint32_t)g_at * vp.at_spd >> 14);   /* AFTER SPEED */
     if (lfo_reset != lfo_reset_seen) { lfo_reset_seen = lfo_reset; lfo_ph = 0; }
     for (t = 0; t < NTICK; t++) {
         uint32_t was = lfo_ph;
-        lfo_ph += patch.lfo_sync ? sync_lfo : LFO_INC[spd > 127u ? 127u : spd];
+        lfo_ph += vp.lfo_sync ? sync_lfo : LFO_INC[spd > 127u ? 127u : spd];
         if (lfo_ph < was) lfo_sh = (int32_t)(noise32(&noise_st) & 0xFFFEu) - 32767;   /* a cycle ended: a new level */
-        g_lfo[t] = patch.lfo_wave == LW_NOISE ? lfo_sh : lfo_shape(lfo_ph, patch.lfo_wave);
+        g_lfo[t] = vp.lfo_wave == LW_NOISE ? lfo_sh : lfo_shape(lfo_ph, vp.lfo_wave);
         for (ch = 0; ch < NCH; ch++) {
-            pwm_ph[ch] += LFO_INC[patch.ch[ch].pwm_spd];
+            pwm_ph[ch] += LFO_INC[vp.ch[ch].pwm_spd];
             g_pwm[ch][t] = lfo_shape(pwm_ph[ch], LW_TRI);
         }
     }
@@ -207,25 +211,31 @@ static void chan_trigger(chan_state_t *s, const chan_patch_t *p)
 
 /* ---- one channel of one voice, one block */
 static const int8_t FEET_SEMIS[6] = {-12, 0, 7, 12, 19, 24};
+/* W_FM: the modulator's frequency over the carrier's, in 1/16 (PW 0..127 picks one of 16): the whole ratios give
+ * harmonic spectra (organ, e.piano, bass), the odd ones the inharmonic bells and the digital edge of the 90s */
+static const uint8_t FM_RATIO16[16] = {8, 16, 24, 32, 48, 56, 64, 80, 96, 112, 128, 22, 28, 45, 57, 226};   /* .5 1 1.5 2 3 3.5 4 5 6 7 8, 1.41 1.75 2.82 3.56 14.1 */
+#define FM_RATIO(pw) FM_RATIO16[(pw) >> 3]
 static void chan_render(voice_t *v, uint32_t ch, int32_t *mix)
 {
     chan_state_t *s = &v->c[ch];
-    const chan_patch_t *p = &patch.ch[ch];
-    uint32_t t, i, wave = p->wave, ph = s->ph;
+    const chan_patch_t *p = &vp.ch[ch];
+    uint32_t t, i, wave = p->wave, ph = s->ph, mph = s->mph;
+    uint32_t fm_r = FM_RATIO(p->pw & 127u);
+    int32_t fm_k = (int32_t)p->pwm * 516;              /* W_FM: the index, the modulator's swing as a phase: up to 2 pi */
     int32_t h1 = s->h1, h2 = s->h2, l1 = s->l1, l2 = s->l2;
-    int32_t bal = ch ? (patch.mix < 64u ? patch.mix * 2 : 127) : (patch.mix > 64u ? (127 - patch.mix) * 2 : 127);
+    int32_t bal = ch ? (vp.mix < 64u ? vp.mix * 2 : 127) : (vp.mix > 64u ? (127 - vp.mix) * 2 : 127);
     int32_t lo_w = v->note < 60u ? 60 - (int32_t)v->note : 0, hi_w = v->note > 60u ? (int32_t)v->note - 60 : 0;   /* 0 .. 36 */
-    int32_t kbe = ((int32_t)patch.kb_bl - 64) * lo_w + ((int32_t)patch.kb_bh - 64) * hi_w;              /* +-24 semitones at the ends */
+    int32_t kbe = ((int32_t)vp.kb_bl - 64) * lo_w + ((int32_t)vp.kb_bh - 64) * hi_w;              /* +-24 semitones at the ends */
     int32_t kbc16 = kbe < 0 ? -((-kbe * 10923) >> 16) : (kbe * 10923) >> 16;                           /* (/ 6, exact on +-4536) */
-    int32_t kbc_lv = clamp(32767 + (((int32_t)patch.kb_ll - 64) * lo_w + ((int32_t)patch.kb_lh - 64) * hi_w) * 14, 0, 32767);
+    int32_t kbc_lv = clamp(32767 + (((int32_t)vp.kb_ll - 64) * lo_w + ((int32_t)vp.kb_lh - 64) * hi_w) * 14, 0, 32767);
     int32_t level = mulq15(mulq15(p->level * 258, bal * 258), kbc_lv), sine_lv = p->sine * 258, noise_lv = p->noise * 258, vcf_lv = p->vcf_lv * 258;
     int32_t vel = v->vel, at_to = v->at_eff, at_from = s->at16;    /* the pressure: ramped over the block (Q15) */
     int32_t vel_q15 = 32767 - mulq15(p->it_level * 258, (127 - vel) * 258);     /* INITIAL LEVEL: 0 = no velocity */
     int32_t itouch16 = ((vel - 64) * p->it_brill * 6) >> 7;                     /* INITIAL BRILLIANCE: +-24 semitones */
     int32_t kbd16 = ((int32_t)v->note - 60) * 16;      /* the filters track the keyboard 1:1 (as the CS-80 V does) */
-    int32_t brill16 = ((int32_t)patch.brill - 64) * 12, reso = (int32_t)patch.reso - 64;
-    int32_t pitch256 = v->pitch256 + v->pb256 + FEET_SEMIS[p->feet] * 256 + (ch ? ((int32_t)patch.detune - 64) * 2 : 0);
-    int32_t vca_depth = patch.lfo_vca * 258;
+    int32_t brill16 = ((int32_t)vp.brill - 64) * 12, reso = (int32_t)vp.reso - 64;
+    int32_t pitch256 = v->pitch256 + v->pb256 + FEET_SEMIS[p->feet] * 256 + (ch ? ((int32_t)vp.detune - 64) * 2 : 0);
+    int32_t vca_depth = vp.lfo_vca * 258;
     s->at16 = at_to;
     if (!level && !s->amp) {                            /* a channel at no level (LEVEL 0, MIX hard over): the envelopes run, nothing renders */
         for (t = 0; t < NTICK; t++) { venv_tick(s, p, v->gate); fenv_tick(s, p, v->gate); }
@@ -236,11 +246,12 @@ static void chan_render(voice_t *v, uint32_t ch, int32_t *mix)
         int32_t at = at_from + (((at_to - at_from) * (int32_t)(t + 1u)) >> 3);   /* this tick's pressure, Q15 */
         int32_t at_q15 = 32767 - mulq15(p->at_level * 129, 32767 - at);          /* AFTER LEVEL: -6 dB until pressed */
         int32_t touch16 = itouch16 + ((mulq15(at, p->at_brill * 258) * 576) >> 15);   /* AFTER BRILLIANCE: +36 semitones */
-        int32_t vco_k = clamp((int32_t)patch.lfo_vco + (mulq15(at, patch.at_vco * 258) >> 8), 0, 127);   /* AFTER VCO: vibrato */
-        int32_t vcf_k = clamp((int32_t)patch.lfo_vcf + (mulq15(at, patch.at_vcf * 258) >> 8), 0, 127);   /* AFTER VCF */
+        int32_t vco_k = clamp((int32_t)vp.lfo_vco + (mulq15(at, vp.at_vco * 258) >> 8), 0, 127);   /* AFTER VCO: vibrato */
+        int32_t vcf_k = clamp((int32_t)vp.lfo_vcf + (mulq15(at, vp.at_vcf * 258) >> 8), 0, 127);   /* AFTER VCF */
         int32_t vco_depth = (vco_k * vco_k * 16645) >> 23;   /* / 504, exact: up to +-2 semitones (1/16) */
         int32_t vcf_depth = (vcf_k * vcf_k * 24967) >> 20;   /* / 42, exact: up to +-24 semitones */
-        uint32_t inc, pw;
+        uint32_t inc, pw, minc;
+        int32_t fm_k_t;
         venv_tick(s, p, v->gate);
         fenv_tick(s, p, v->gate);
         if (!s->vstage && !amp0) {                     /* silent: this channel is done for the block */
@@ -255,6 +266,10 @@ static void chan_render(voice_t *v, uint32_t ch, int32_t *mix)
         s->amp = amp1;
         /* the pitch: feet, vibrato */
         inc = pitch_inc256(pitch256 + ((lfo * vco_depth) >> 11));
+        minc = (inc >> 4) * fm_r;                      /* (wraps above Nyquist as the phase does: the alias it would be anyway) */
+        fm_k_t = fm_k + (mulq15(g_pwm[ch][t], p->pwm_spd ? fm_k >> 3 : 0));   /* +-1/8 of the index from the PWM triangle */
+        if (fm_k_t > 65535) fm_k_t = 65535;
+        if (fm_k_t < 0) fm_k_t = 0;
         /* the pulse width: 50 % .. 95 % and the PWM triangle, kept within 5 .. 95 % */
         pw_d = p->pw * 7598415 + mulq15(g_pwm[ch][t], p->pwm) * 7598415;
         pw = 0x80000000u + (uint32_t)clamp(pw_d, -966367641, 966367641);
@@ -270,10 +285,17 @@ static void chan_render(voice_t *v, uint32_t ch, int32_t *mix)
         }
         for (i = 0; i < CTL; i++) {
             int32_t x, lp, hp, amp = amp0 + (((amp1 - amp0) * (int32_t)i) >> 5);
-            x = osc_saw(ph, inc);
-            if (wave != W_SAW) {                       /* the pulse from the same sawtooth: one blep saved on BOTH */
-                int32_t pl = (x - osc_saw(ph + pw, inc)) >> 1;
-                x = wave == W_PULSE ? pl : (x + pl) >> 1;
+            if (wave == W_FM) {                        /* the carrier's sine, its phase pushed by the modulator's (the PWM
+                                                        * triangle sweeps the index a little: the "digital" shimmer) */
+                int32_t m = SINE[mph >> 22];          /* (the modulator uninterpolated: it only bends the phase; a third of the cost) */
+                x = sine_i(ph + ((uint32_t)(m * fm_k_t) << 1));
+                mph += minc;
+            } else {
+                x = osc_saw(ph, inc);
+                if (wave != W_SAW) {                   /* the pulse from the same sawtooth: one blep saved on BOTH */
+                    int32_t pl = (x - osc_saw(ph + pw, inc)) >> 1;
+                    x = wave == W_PULSE ? pl : (x + pl) >> 1;
+                }
             }
             if (noise_lv)
                 x += mulq15(g_noise[t * CTL + i], noise_lv);
@@ -291,6 +313,7 @@ static void chan_render(voice_t *v, uint32_t ch, int32_t *mix)
     }
 done:
     s->ph = ph;
+    s->mph = mph;
     s->h1 = h1; s->h2 = h2; s->l1 = l1; s->l2 = l2;
 }
 
@@ -298,17 +321,17 @@ done:
  * knobs); when the key goes it falls. The pressure in effect is the larger of the key's and the curve's */
 static void auto_at_block(voice_t *w)
 {
-    uint32_t lvl = patch.aat_level, wait = (uint32_t)patch.aat_delay * patch.aat_delay * 5512u >> 14;   /* blocks... */
+    uint32_t lvl = vp.aat_level, wait = (uint32_t)vp.aat_delay * vp.aat_delay * 5512u >> 14;   /* blocks... */
     int32_t target = (int32_t)lvl << 17, cur = w->aat, at;
     if (aat_on && lvl && w->gate) {
         if (w->aat_t < 0xFFFFu) w->aat_t++;
         if (w->aat_t * NTICK > wait) {                 /* (wait is in ticks: a block is NTICK of them) */
-            uint32_t rise = 2u + ((uint32_t)patch.aat_rise * patch.aat_rise * 881u >> 14);   /* blocks, 2 .. ~700 */
+            uint32_t rise = 2u + ((uint32_t)vp.aat_rise * vp.aat_rise * 881u >> 14);   /* blocks, 2 .. ~700 */
             int32_t step = target / (int32_t)rise;
             cur = cur + step > target ? target : cur + step;
         }
     } else {
-        uint32_t fall = 1u + ((uint32_t)patch.aat_fall * patch.aat_fall * 881u >> 14);
+        uint32_t fall = 1u + ((uint32_t)vp.aat_fall * vp.aat_fall * 881u >> 14);
         cur -= cur / (int32_t)fall + 1;
         if (cur < 0) cur = 0;
     }
@@ -327,28 +350,28 @@ static void voices_render(uint32_t first, uint32_t step, int32_t *mix)
     for (v = first; v < NV; v += step) {
         voice_t *w = &voices[v];
         uint32_t trig = w->trig, any = 0;
-        int32_t target = (int32_t)w->note * 256 + tune256 + w->uni256 + bend256 + rib256 + (((w->drift >> 8) * (int32_t)patch.vintage) >> 7);
+        int32_t target = (int32_t)w->note * 256 + tune256 + w->uni256 + bend256 + rib256 + (((w->drift >> 8) * (int32_t)vp.vintage) >> 7);
         if (trig != w->seen) {                         /* a new note: pitch, envelopes */
             w->seen = trig;
-            w->pitch256 = patch.porta ? w->from256 + tune256 + w->uni256 + bend256 + rib256 : target;
-            w->pb256 = -(((int32_t)w->vel * patch.pbend) >> 5);   /* INITIAL PITCHBEND: up to -2 semitones, velocity */
+            w->pitch256 = vp.porta ? w->from256 + tune256 + w->uni256 + bend256 + rib256 : target;
+            w->pb256 = -(((int32_t)w->vel * vp.pbend) >> 5);   /* INITIAL PITCHBEND: up to -2 semitones, velocity */
             w->aat_t = 0;                              /* the auto after touch curve starts over (keeping its level) */
             for (ch = 0; ch < NCH; ch++)
-                chan_trigger(&w->c[ch], &patch.ch[ch]);
+                chan_trigger(&w->c[ch], &vp.ch[ch]);
         }
-        if (patch.porta) {                             /* portamento: 2 s an octave at the longest, per block */
-            int32_t step = (12 * 256 * (int32_t)HALF_FRAMES) / (int32_t)(2u * FS * patch.porta * patch.porta / 16129u + 1u);
+        if (vp.porta) {                             /* portamento: 2 s an octave at the longest, per block */
+            int32_t step = (12 * 256 * (int32_t)HALF_FRAMES) / (int32_t)(2u * FS * vp.porta * vp.porta / 16129u + 1u);
             int32_t d = target - w->pitch256;
             if (d > step) w->pitch256 += step;
             else if (d < -step) w->pitch256 -= step;
             else w->pitch256 = target;
-            if (patch.gliss && w->pitch256 != target)  /* glissando: the glide in semitone steps */
+            if (vp.gliss && w->pitch256 != target)  /* glissando: the glide in semitone steps */
                 w->pitch256 = ((w->pitch256 + 128) & ~255) ;
         } else
             w->pitch256 = target;
         w->pb256 -= w->pb256 >> 4;                     /* the initial bend slides up to pitch: a block a block, ~300 ms */
         auto_at_block(w);
-        if (patch.vintage) {                           /* the drift: towards a point a few cents off, picked afresh now
+        if (vp.vintage) {                           /* the drift: towards a point a few cents off, picked afresh now
                                                         * and then; VINTAGE 127 is +-12 cents. In 1/65536 semitone */
             uint32_t r = noise32(&w->drift_rng);
             if ((r & 255u) < 2u)                       /* a new destination every ~0.75 s on average */
@@ -370,20 +393,20 @@ static int32_t rm_env;                   /* Q15 */
 static uint8_t rm_stage;                 /* 0 rest, 1 attack, 2 decay */
 static void ring_mod(int32_t *mix, uint32_t n)
 {
-    int32_t mod = patch.rm_mod * 258, dry = 32767 - mod;
+    int32_t mod = vp.rm_mod * 258, dry = 32767 - mod;
     uint32_t t, i;
     if (rm_seen != rm_trig) { rm_seen = rm_trig; rm_stage = 1; }
     for (t = 0; t < n / CTL; t++) {
         uint32_t idx;
         uint32_t inc;
         if (rm_stage == 1) {
-            rm_env += ((1 << 15) * (int32_t)ATT_Q16[patch.rm_a]) >> 16;
+            rm_env += ((1 << 15) * (int32_t)ATT_Q16[vp.rm_a]) >> 16;
             if (rm_env >= 32767) { rm_env = 32767; rm_stage = 2; }
         } else if (rm_stage == 2) {
-            rm_env -= (rm_env * (int32_t)DEC_Q16[patch.rm_d]) >> 16;
+            rm_env -= (rm_env * (int32_t)DEC_Q16[vp.rm_d]) >> 16;
             if (rm_env < 64) { rm_env = 0; rm_stage = 0; }
         }
-        idx = patch.rm_spd + ((uint32_t)rm_env * patch.rm_depth >> 15);
+        idx = vp.rm_spd + ((uint32_t)rm_env * vp.rm_depth >> 15);
         inc = RM_INC[idx > 127u ? 127u : idx];
         if (!mod) { rm_ph += inc * CTL; continue; }
         for (i = t * CTL; i < (t + 1u) * CTL; i++) {
@@ -403,9 +426,9 @@ static uint32_t cho_w, cho_ph;
 static int32_t cho_fb;                   /* the flanger's feedback: the left tap last frame */
 static void chorus(const int32_t *mix, int32_t *out, uint32_t n)
 {
-    uint32_t mode = patch.cho_mode, i;
-    uint32_t spd = patch.cho_spd * 100u / 127u;          /* 0.1 .. ~11 Hz of the LFO table */
-    int32_t depth = patch.cho_depth * 258, base, swing, trem;
+    uint32_t mode = vp.cho_mode, i;
+    uint32_t spd = vp.cho_spd * 100u / 127u;          /* 0.1 .. ~11 Hz of the LFO table */
+    int32_t depth = vp.cho_depth * 258, base, swing, trem;
     if (!mode) {
         for (i = 0; i < n; i++) { out[2u * i] += mix[i]; out[2u * i + 1u] += mix[i]; }
         return;
@@ -444,7 +467,7 @@ static void chorus(const int32_t *mix, int32_t *out, uint32_t n)
 static void fx_drive(int32_t *m, uint32_t n)
 {
     uint32_t i;
-    int32_t d = patch.drive, g = 256 + d * 16, lv = (int32_t)patch.drive_lv * patch.drive_lv;   /* the gain in Q8 (x1 .. x9); LEVEL squared: 4096 = as it was, +-12 dB */
+    int32_t d = vp.drive, g = 256 + d * 16, lv = (int32_t)vp.drive_lv * vp.drive_lv;   /* the gain in Q8 (x1 .. x9); LEVEL squared: 4096 = as it was, +-12 dB */
     int32_t comp = 32767 * 64 / (64 + d);          /* ~1 / sqrt(gain): a quiet note keeps its level, a loud one is held */
     if (!d && lv == 4096) return;
     for (i = 0; i < n; i++) {
@@ -456,7 +479,7 @@ static int32_t eq_lo[2], eq_hi[2];
 static void fx_eq(int32_t *st, uint32_t n)
 {
     uint32_t i, c;
-    int32_t lo = (int32_t)patch.eq_lo - 64, hi = (int32_t)patch.eq_hi - 64, klo, khi;
+    int32_t lo = (int32_t)vp.eq_lo - 64, hi = (int32_t)vp.eq_hi - 64, klo, khi;
     if (!lo && !hi) return;
     klo = lo > 0 ? lo * 390 : lo * 96;                /* Q13: +3.0 (x4, +12 dB) .. -0.75 (x0.25, -12 dB) */
     khi = hi > 0 ? hi * 390 : hi * 96;
@@ -483,7 +506,7 @@ static volatile int32_t out_peak;         /* the last block's output peak (after
 static void voices_block(int32_t *out, uint32_t n)
 {
     uint32_t i, t0 = fm1_ticks();
-    int32_t vol = patch.volume * 258;
+    int32_t vol = vp.volume * 258;
     int submitted;
     (void)n;
     block_prepare();
@@ -561,8 +584,8 @@ static void voice_take(uint32_t note, uint32_t vel, int32_t uni)   /* one voice 
 static void voice_on(uint32_t note, uint32_t vel)
 {
     if (note > 127u) return;
-    if (patch.unison) {                                /* UNISON: two voices, a little flat and a little sharp of the note */
-        int32_t d = ((int32_t)patch.unison * 64) / 127;
+    if (vp.unison) {                                /* UNISON: two voices, a little flat and a little sharp of the note */
+        int32_t d = ((int32_t)vp.unison * 64) / 127;
         voice_take(note, vel, -d);
         voice_take(note, vel, d);
     } else

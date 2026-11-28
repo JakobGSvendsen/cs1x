@@ -127,7 +127,9 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
 
 /* ---- flash: read anywhere; erase / program only the update's staging area and the settings sector */
 #define SETTINGS_AT 0x000FC000u                 /* one 4 KiB sector of Felucca's globals area */
+#ifndef BANK_AT
 #define BANK_AT 0x00098000u                     /* the user presets: one 4 KiB sector of the family's data area */
+#endif
 #define BANK_LEN 0x1000u
 #define FL_RANGE_OK(off, n) (FL_IN(off, n, FL_OTA_LO, FL_OTA_HI) || FL_IN(off, n, SETTINGS_AT, SETTINGS_AT + 0x1000u) || \
                              FL_IN(off, n, BANK_AT, BANK_AT + BANK_LEN))
