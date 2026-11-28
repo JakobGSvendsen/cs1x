@@ -435,7 +435,8 @@ void fm1_cstart(void)
     fm1_boot.p3_rst = (uint8_t)p3;
     if (boot_mode == BOOT_RECOVERY || recovery_key())
         recovery_main();                        /* OCT- at power-on: the USB rescue */
-    flash_ok = FL_FAR(fl_jedec_ram)() == 0x856014u;
+    { uint32_t id = FL_FAR(fl_jedec_ram)();             /* (CS-1X) the P25Q80 (0x856014), and the UC25HQ80 of newer FM-1s (0xB36014): the same commands (Skiff 2.2, #96) */
+      flash_ok = id == 0x856014u || id == 0xB36014u; }
     ota_boot_cleanup();
     lcd_init();
     lcd_fill(0, 0, 240, 240, C_BLACK);

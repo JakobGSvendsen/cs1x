@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# CS-1X: a tag vX.Y (vX.Y.Z, vX.Y-beta) builds the release (./build.sh --release X.Y: identity FM-1_9638XY, the
+# package cs1x-X.Y.fwsc) and publishes it as a GitHub release with the package attached, a pre-release (beta) while
+# the version is 0.x or the tag says beta / alpha / rc. The FM-1 Firmware Hub reads these releases.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Host tests and fuzz
+        run: |
+          pip install Pillow
+          tests/run_host.sh
+          tests/fuzz.sh 60 20000
+      - name: JieLi toolchain
+        run: |
+          tools/get_toolchain.sh "$HOME/.jieli"
+          echo "JIELI_TOOLCHAIN=$HOME/.jieli/toolchain" >> "$GITHUB_ENV"
+      - name: AC79 SDK V1.2.1 (three files)
+        run: |
+          URL=https://gitee.com/Jieli-Tech/fw-AC79_AIoT_SDK.git
+          git init -q "$HOME/ac79" && cd "$HOME/ac79"
+          git remote add o "$URL"
+          git sparse-checkout set cpu/wl82/tools
+          git fetch -q --depth 1 --filter=blob:none o refs/tags/AC79NN_SDK_V1.2.1_2023-12-13
+          git checkout -q FETCH_HEAD
+          printf '%s  %s\n' \
+            4e3b4c220dc96641cb5a723f41e68ce41d5261ae9434bb33fbd7f2c59976ded4 cpu/wl82/tools/uboot.boot \
+            276579954f076886a6a7694f65dc71c034a63a2c204b76749065c0ac7b010d1b cpu/wl82/tools/cfg_tool.bin \
+            41167491bffed4651750719c973d2758adeb9021a5670d02d6a53c85ed80ea7d cpu/wl82/tools/cfg/eq_cfg_hw.bin \
+            | sha256sum -c
+          echo "AC79_SDK=$HOME/ac79" >> "$GITHUB_ENV"
+      - name: Build the release
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          ./build.sh --release "$V" 2>&1 | tee build.log
+          ! grep -q "differs from AC79NN_SDK" build.log
+          ls build/cs1x-*.fwsc
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          PRE=""
+          case "$V" in 0.*|*beta*|*alpha*|*rc*) PRE="--prerelease";; esac
+          cd build && sha256sum cs1x-*.fwsc > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" cs1x-*.fwsc SHA256SUMS $PRE --title "CS-1X $V" \
+            --notes "CS-1X $V$([ -n "$PRE" ] && echo ' (beta)'): see the README. Install with python3 tools/fm1_install.py cs1x-$V.fwsc, or from the FM-1 Firmware Hub. Custom firmware, at your own risk: hold OCT- at power-on for the USB rescue."

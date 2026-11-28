@@ -35,6 +35,10 @@ stays the after touch (CS-1's EXPR CC now defaults to off, so the mod wheel is f
 | `tools/build.py` | package identity `FM-1_97N` |
 | `tests/host.c` | script lines `T shot`, `T down ID`, `T up ID`; `tests/scripts/cs1x_*.txt` |
 
+**Beta.** Tested on a real FM-1 with the newer flash chip (UC25HQ80, `0xB36014`) only; not yet on a unit with the
+original chip (P25Q80, `0x856014`). From 0.1 the firmware accepts both chips (before, the newer chip kept it from
+saving settings and user performances, and the update loader from installing over it).
+
 Not checked here: the device build (it needs the JieLi toolchain and the AC79 SDK, see below) and the CPU load on the
 chip. An FM layer costs more than a sawtooth; play an eight-note chord on DIGI PIANO or DIGI WAVE and read the load
 on the status line (the two numbers after VOICES). The web emulator and the documentation site under `web/` still

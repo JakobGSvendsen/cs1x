@@ -5,6 +5,7 @@
 name: firmware
 on:
   push:
+    branches: ["**"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,6 +21,8 @@ jobs:
         run: |
           pip install Pillow
           tests/run_host.sh
+      - name: Fuzz (random sessions under the address and undefined-behaviour sanitizers)
+        run: tests/fuzz.sh 60 20000
       - name: JieLi toolchain
         run: |
           tools/get_toolchain.sh "$HOME/.jieli"
