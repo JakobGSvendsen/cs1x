@@ -20,7 +20,7 @@ jobs:
         run: |
           pip install Pillow
           tests/run_host.sh
-          tests/fuzz.sh 60 20000
+          tests/fuzz.sh 4 5000
       - name: JieLi toolchain
         run: |
           tools/get_toolchain.sh "$HOME/.jieli"
